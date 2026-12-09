@@ -26,18 +26,26 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::WaveletSample;
 use crate::err::{OscletError, try_vec};
+use crate::lifting::{LiftKernels, LiftKernelsProvider, LiftStep};
 use crate::{
     Dwt, DwtExecutor, DwtForwardExecutor, DwtInverseExecutor, DwtSize, IncompleteDwtExecutor,
-    MultiDwt,
+    MultiDwt, WaveletSample,
 };
 use num_traits::AsPrimitive;
-use std::marker::PhantomData;
 
-#[derive(Default)]
+const STEPS: [LiftStep; 2] = [LiftStep::Predict(-0.5), LiftStep::Update(0.25)];
+
 pub(crate) struct Cdf53<T> {
-    phantom0: PhantomData<T>,
+    kernels: LiftKernels<T>,
+}
+
+impl<T: LiftKernelsProvider> Default for Cdf53<T> {
+    fn default() -> Self {
+        Self {
+            kernels: T::lift_kernels(),
+        }
+    }
 }
 
 impl<T: WaveletSample> DwtForwardExecutor<T> for Cdf53<T>
@@ -62,59 +70,7 @@ where
         if details.len() != n / 2 {
             return Err(OscletError::ApproxSizeNotMatches(details.len(), n));
         }
-
-        details[0] = fmla(input[0] + input[1], (-0.5f64).as_(), input[0]);
-
-        // Split into even (approx) and odd (detail)
-        // Predict step: d[i] = odd - floor((even_left + even_right)/2)
-        let signal_n = &input[1..];
-        let signal_n2 = &input[2..];
-
-        for (((dst, &s_previous), &s_current), &s_next) in details
-            .iter_mut()
-            .zip(input.iter().step_by(2))
-            .zip(signal_n.iter().step_by(2))
-            .zip(signal_n2.iter().step_by(2))
-        {
-            let left = s_previous;
-            let right = s_next;
-            *dst = fmla(left + right, (-0.5f64).as_(), s_current);
-        }
-
-        // Handle last odd index if n is even (boundary)
-        if n.is_multiple_of(2) {
-            let i = n - 1;
-            let left = input[i - 1];
-            *details.last_mut().unwrap() = fmla(left + left, (-0.5f64).as_(), input[i]);
-        }
-
-        for (dst, src) in approx.iter_mut().zip(input.iter().step_by(2)) {
-            *dst = *src;
-        }
-
-        // Update step: s[i] = even + floor((d_left + d_right + 2)/4)
-        approx[0] = fmla(details[0] + details[0], 0.25f64.as_(), approx[0]);
-
-        let details_next = &details[1..];
-        let approx_len = approx.len();
-        let approx_k = &mut approx[1..approx_len - 1];
-
-        for ((dst, detail), detail_next) in approx_k
-            .iter_mut()
-            .zip(details.iter())
-            .zip(details_next.iter())
-        {
-            let d_left = *detail;
-            let d_right = *detail_next;
-            *dst = fmla(d_left + d_right, 0.25f64.as_(), *dst);
-        }
-
-        if approx.len() > 1 {
-            let i = approx.len() - 1;
-            let d_left = details[i - 1];
-            let d_right = *details.last().unwrap();
-            approx[i] = fmla(d_left + d_right, 0.25f64.as_(), approx[i]);
-        }
+        self.kernels.forward(input, approx, details, &STEPS, None);
         Ok(())
     }
 
@@ -172,81 +128,7 @@ where
         if n < 3 {
             return Err(OscletError::MinFilterSize(n, 3));
         }
-
-        // Inverse update step: s[i] = even - floor((d_left + d_right + 2)/4)
-        let mut approx_inv = approx.to_vec();
-        approx_inv[0] = fmla(details[0] + details[0], (-0.25f64).as_(), approx_inv[0]);
-        let approx_k = &mut approx_inv[1..];
-        let detail_next = &details[1..];
-
-        let mut iters = 1usize;
-
-        for ((dst, detail), detail_next) in approx_k
-            .iter_mut()
-            .zip(details.iter())
-            .zip(detail_next.iter())
-        {
-            let d_left = *detail;
-            let d_right = *detail_next;
-            *dst = fmla(d_left + d_right, (-0.25f64).as_(), *dst);
-            iters += 1;
-        }
-
-        if iters < approx.len() {
-            let i = approx.len() - 1;
-            let d_left = details[i - 1];
-            let d_right = if i < details.len() {
-                details[i]
-            } else {
-                details[details.len() - 1]
-            };
-            approx_inv[i] = fmla(d_left + d_right, (-0.25f64).as_(), approx_inv[i]);
-        }
-
-        // Inverse predict step: odd = detail + floor((even_left + even_right)/2)
-        let approx_next = &approx_inv[1..];
-        let mut odd_values: Vec<T> = try_vec![T::default(); details.len()];
-
-        for (((dst, &current), &next), &detail) in odd_values
-            .iter_mut()
-            .zip(approx_inv.iter())
-            .zip(approx_next.iter())
-            .zip(details.iter())
-        {
-            let left = current;
-            let right = next;
-            *dst = fmla(left + right, 0.5f64.as_(), detail);
-        }
-
-        if !details.is_empty() {
-            let i = details.len() - 1;
-            let left = approx_inv[i];
-            let right = if i + 1 < approx_inv.len() {
-                approx_inv[i + 1]
-            } else {
-                left
-            };
-            odd_values[i] = fmla(left + right, 0.5f64.as_(), details[i]);
-        }
-
-        // Interleave even and odd
-        for ((dst, &even), &odd) in output
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(approx_inv.iter())
-            .zip(odd_values.iter())
-        {
-            dst[0] = even;
-            dst[1] = odd;
-        }
-        let chunks = output.as_chunks_mut::<2>().1;
-        if let Some(dst) = chunks.get_mut(0) {
-            // Only one even value left at the end
-            *dst = *approx_inv.last().unwrap();
-        }
-
-        Ok(())
+        self.kernels.inverse(approx, details, output, &STEPS, None)
     }
 
     fn idwt_size(&self, input_length: DwtSize) -> usize {
@@ -268,92 +150,39 @@ macro_rules! define_dwt_cdf_float {
         use crate::DwtRef;
         use crate::MultiLevelDwtRef;
 
-        impl<
-            T: WaveletSample,
-        > DwtExecutor<T> for $for_clazz<T>
+        impl<T: WaveletSample> DwtExecutor<T> for $for_clazz<T>
         where
             f64: AsPrimitive<T>,
         {
             fn dwt(&self, signal: &[T], level: usize) -> Result<Dwt<T>, OscletError> {
-                if signal.len() < $min_size {
-                    return Err(OscletError::BufferWasTooSmallForLevel);
-                }
-                if level == 0 || level == 1 {
-                    let mut approx = try_vec![T::default(); signal.len().div_ceil(2)];
-                    let mut details = try_vec![T::default(); signal.len() / 2];
-
-                    self.execute_forward(signal, &mut approx, &mut details)?;
-
-                    Ok(Dwt {
-                        approximations: approx,
-                        details,
-                    })
-                } else {
-                    let mut current_signal = signal.to_vec();
-                    let mut approx = vec![];
-                    let mut details = vec![];
-
-                    for _ in 0..level {
-                        if current_signal.len() < $min_size {
-                            return Err(OscletError::BufferWasTooSmallForLevel);
-                        }
-
-                        approx = try_vec![T::default(); current_signal.len().div_ceil(2)];
-                        details = try_vec![T::default(); current_signal.len() / 2];
-
-                        // Forward DWT on current signal
-                        self.execute_forward(&current_signal, &mut approx, &mut details)?;
-
-                        // Next level uses only the approximation
-                        current_signal = approx.to_vec();
-                    }
-
-                    Ok(Dwt {
-                        approximations: approx,
-                        details,
-                    })
-                }
+                let mut levels = self.multi_dwt(signal, level.max(1))?;
+                Ok(levels.levels.pop().unwrap())
             }
 
             fn multi_dwt(&self, signal: &[T], levels: usize) -> Result<MultiDwt<T>, OscletError> {
                 if signal.len() < $min_size {
                     return Err(OscletError::BufferWasTooSmallForLevel);
                 }
-                if levels == 0 || levels == 1 {
-                    let mut approx = try_vec![T::default(); signal.len().div_ceil(2)];
-                    let mut details = try_vec![T::default(); signal.len() / 2];
-
-                    self.execute_forward(signal, &mut approx, &mut details)?;
-
-                    return Ok(MultiDwt {
-                        levels: vec![Dwt {
-                            approximations: approx,
-                            details,
-                        }],
-                    });
-                }
-
-                let mut current_signal = signal.to_vec();
-                let mut approx = try_vec![T::default(); signal.len().div_ceil(2)];
-                let mut levels_store = Vec::with_capacity(levels);
+                let levels = levels.max(1);
+                let mut levels_store: Vec<Dwt<T>> = Vec::with_capacity(levels);
 
                 for _ in 0..levels {
-                    if current_signal.len() < $min_size {
+                    // every level consumes the previous approximation, no copies needed
+                    let input: &[T] = match levels_store.last() {
+                        Some(prev) => &prev.approximations,
+                        None => signal,
+                    };
+                    if input.len() < $min_size {
                         return Err(OscletError::BufferWasTooSmallForLevel);
                     }
 
-                    let approx_len = current_signal.len().div_ceil(2);
-                    let details_len = current_signal.len() / 2;
+                    let mut approx = try_vec![T::default(); input.len().div_ceil(2)];
+                    let mut details = try_vec![T::default(); input.len() / 2];
 
-                    approx.resize(approx_len, T::default());
-                    let mut details = try_vec![T::default(); details_len];
-
-                    self.execute_forward(&current_signal, &mut approx, &mut details)?;
-
-                    std::mem::swap(&mut current_signal, &mut approx);
+                    self.execute_forward(input, &mut approx, &mut details)?;
 
                     levels_store.push(Dwt {
-                        approximations: current_signal.clone(),
+                        approximations: approx,
                         details,
                     });
                 }
@@ -370,26 +199,47 @@ macro_rules! define_dwt_cdf_float {
             }
 
             fn multi_idwt(&self, dwt: &MultiLevelDwtRef<'_, T>) -> Result<Vec<T>, OscletError> {
-                  if dwt.details.is_empty() || dwt.approximations.is_empty() {
+                if dwt.details.is_empty() || dwt.approximations.is_empty() {
                     return Err(OscletError::ZeroedBaseSize);
                 }
-                let mut current_approximations = dwt.approximations;
                 let mut output = self.idwt(&DwtRef {
-                    approximations: current_approximations,
+                    approximations: dwt.approximations,
                     details: dwt.details.last().unwrap(),
                 })?;
-                if dwt.details.len() == 1 {
+                let details_remainder = &dwt.details[..dwt.details.len() - 1];
+                if details_remainder.is_empty() {
                     return Ok(output);
                 }
-                let details_remainder = &dwt.details[..dwt.details.len() - 1];
-                current_approximations = &output;
+                // Two buffers sized up-front, alternating so that the last level
+                // lands in the larger one: no per-level allocations.
+                let mut sizes = Vec::with_capacity(details_remainder.len());
+                let mut cur_len = output.len();
                 for details in details_remainder.iter().rev() {
-                    output = self.idwt(&DwtRef {
-                        approximations: current_approximations,
-                        details,
-                    })?;
-                    current_approximations = &output;
+                    cur_len += details.len();
+                    sizes.push(cur_len);
                 }
+                let final_len = cur_len;
+                let other_len = sizes.iter().rev().skip(1).copied().max().unwrap_or(0);
+                let mut big = try_vec![T::default(); final_len];
+                let mut small = try_vec![T::default(); other_len.max(output.len())];
+                let mut src_is_small = sizes.len() % 2 == 1;
+                {
+                    let first = if src_is_small { &mut small } else { &mut big };
+                    first[..output.len()].copy_from_slice(&output);
+                }
+                let mut src_len = output.len();
+                for (details, &dst_len) in details_remainder.iter().rev().zip(sizes.iter()) {
+                    let (src, dst) = if src_is_small {
+                        (&small[..src_len], &mut big[..dst_len])
+                    } else {
+                        (&big[..src_len], &mut small[..dst_len])
+                    };
+                    self.execute_inverse(src, details, dst)?;
+                    src_len = dst_len;
+                    src_is_small = !src_is_small;
+                }
+                debug_assert!(!src_is_small && src_len == final_len);
+                output = big;
 
                 Ok(output)
             }
@@ -397,7 +247,6 @@ macro_rules! define_dwt_cdf_float {
     };
 }
 
-use crate::mla::fmla;
 pub(crate) use define_dwt_cdf_float;
 
 define_dwt_cdf_float!(Cdf53, 3);
@@ -408,9 +257,7 @@ mod tests {
 
     #[test]
     fn test_cdf53() {
-        let i16_cdf53 = Cdf53::<f32> {
-            phantom0: Default::default(),
-        };
+        let i16_cdf53 = Cdf53::<f32>::default();
         let o_signal = vec![
             10, 20, 30, 40, 50, 60, 70, 80, 52, 63, 13, 255, 63, 42, 32, 12, 52, 54, 23, 125, 23,
             255, 43, 23, 123, 54, 34, 255, 255, 23, 255, 32, 13, 15, 65, 23, 5, 7, 7, 3, 9,
@@ -438,9 +285,7 @@ mod tests {
 
     #[test]
     fn test_cdf53_1() {
-        let i16_cdf53 = Cdf53::<f32> {
-            phantom0: Default::default(),
-        };
+        let i16_cdf53 = Cdf53::<f32>::default();
         let o_signal = vec![
             10i16, 20, 30, 40, 50, 60, 70, 80, 52, 63, 13, 255, 63, 42, 32, 12, 52, 54, 23, 125,
             23, 255, 43, 23, 123, 54, 34, 255, 255, 23, 255, 32, 13, 15, 65, 23, 5, 7, 7, 3, 9, 1,
@@ -468,9 +313,7 @@ mod tests {
 
     #[test]
     fn test_cdf53_2() {
-        let i16_cdf53 = Cdf53::<f32> {
-            phantom0: Default::default(),
-        };
+        let i16_cdf53 = Cdf53::<f32>::default();
         let o_signal = vec![
             1, 55, 523, 40, 8, 32, 45, 166, 52, 63, 13, 255, 63, 42, 32, 12, 52, 54, 23, 125, 23,
             255, 43, 23, 123, 54, 34, 255, 255, 23, 255, 32, 13, 15, 65, 23, 5, 7, 7, 3, 9, 1,
@@ -503,17 +346,13 @@ mod tests {
         for i in 0..data_length {
             input[i] = i as f32 / data_length as f32;
         }
-        let i16_cdf53 = Cdf53::<f32> {
-            phantom0: Default::default(),
-        };
+        let i16_cdf53 = Cdf53::<f32>::default();
         _ = i16_cdf53.multi_dwt(&input, 4).unwrap();
     }
 
     #[test]
     fn test_cdf97_multilevel() {
-        let m_cdf97 = Cdf53::<f32> {
-            phantom0: Default::default(),
-        };
+        let m_cdf97 = Cdf53::<f32>::default();
         let o_signal = vec![
             1, 55, 523, 40, 8, 32, 45, 166, 52, 63, 13, 255, 63, 42, 32, 12, 52, 54, 23, 125, 23,
             255, 43, 23, 123, 54, 34, 255, 255, 23, 255, 32, 13, 15, 65, 23, 5, 7, 7, 3, 9, 1,

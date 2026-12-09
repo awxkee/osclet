@@ -57,10 +57,13 @@ mod err;
 mod factory;
 mod fast_divide;
 mod filter_padding;
+mod lifting;
 mod mla;
 mod modwt;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
+mod poly;
+mod simd;
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
 mod sse;
 mod symlets;
@@ -70,14 +73,6 @@ mod util;
 mod vaidyanathan;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 mod wasm;
-mod wavelet10taps;
-mod wavelet12taps;
-mod wavelet16taps;
-mod wavelet2taps;
-mod wavelet4taps;
-mod wavelet6taps;
-mod wavelet8taps;
-mod wavelet_n_taps;
 
 pub(crate) trait WaveletSample:
     Copy
@@ -419,16 +414,7 @@ impl Osclet {
         f64: AsPrimitive<T>,
     {
         let filter = db.get_wavelet();
-        match filter.len() {
-            2 => T::wavelet_2_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            4 => T::wavelet_4_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            6 => T::wavelet_6_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            8 => T::wavelet_8_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            10 => T::wavelet_10_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            12 => T::wavelet_12_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            16 => T::wavelet_16_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            _ => T::wavelet_n_taps(border_mode, filter.as_ref()),
-        }
+        T::make_dwt(border_mode, filter.as_ref())
     }
 
     /// Internal helper to create a wavelet executor based on a provided wavelet filter.
@@ -443,16 +429,7 @@ impl Osclet {
         f64: AsPrimitive<T>,
     {
         let filter = db.get_wavelet();
-        match filter.len() {
-            2 => T::wavelet_2_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            4 => T::wavelet_4_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            6 => T::wavelet_6_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            8 => T::wavelet_8_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            10 => T::wavelet_10_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            12 => T::wavelet_12_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            16 => T::wavelet_16_taps(border_mode, filter.as_ref().try_into().unwrap()),
-            _ => T::wavelet_n_taps(border_mode, filter.as_ref()),
-        }
+        T::make_dwt(border_mode, filter.as_ref())
     }
 
     /// Internal implementation for creating a Daubechies wavelet executor.
@@ -849,14 +826,6 @@ impl Osclet {
     /// A boxed dynamic trait object implementing [`DwtExecutor<f32>`],
     /// capable of performing both forward and inverse transforms.
     pub fn make_cdf53_f32() -> Arc<dyn DwtExecutor<f32> + Send + Sync> {
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        {
-            use crate::factory::has_valid_avx;
-            if has_valid_avx() {
-                use crate::avx::AvxCdf53;
-                return Arc::new(AvxCdf53::default());
-            }
-        }
         Arc::new(Cdf53::<f32>::default())
     }
 
@@ -875,14 +844,6 @@ impl Osclet {
     /// A boxed dynamic trait object implementing [`DwtExecutor<f64>`],
     /// providing both forward and inverse transform capabilities.
     pub fn make_cdf53_f64() -> Arc<dyn DwtExecutor<f64> + Send + Sync> {
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        {
-            use crate::factory::has_valid_avx;
-            if has_valid_avx() {
-                use crate::avx::AvxCdf53;
-                return Arc::new(AvxCdf53::default());
-            }
-        }
         Arc::new(Cdf53::<f64>::default())
     }
 
@@ -896,23 +857,7 @@ impl Osclet {
     /// - `Arc<dyn DwtExecutor<f32> + Send + Sync>`: A heap-allocated DWT executor object
     ///   that is thread-safe and can be shared across threads.
     pub fn make_cdf97_f32() -> Arc<dyn DwtExecutor<f32> + Send + Sync> {
-        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-        {
-            use crate::neon::NeonCdf97F32;
-            Arc::new(NeonCdf97F32::default())
-        }
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        {
-            use crate::factory::has_valid_avx;
-            if has_valid_avx() {
-                use crate::avx::AvxCdf97;
-                return Arc::new(AvxCdf97::default());
-            }
-        }
-        #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
-        {
-            Arc::new(Cdf97::<f32>::default())
-        }
+        Arc::new(Cdf97::<f32>::default())
     }
 
     /// Create a forward and inverse DWT executor for the CDF 9/7 wavelet using `f64`.
@@ -925,14 +870,6 @@ impl Osclet {
     /// - `Arc<dyn DwtExecutor<f64> + Send + Sync>`: A heap-allocated DWT executor object
     ///   that is thread-safe and can be shared across threads.
     pub fn make_cdf97_f64() -> Arc<dyn DwtExecutor<f64> + Send + Sync> {
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        {
-            use crate::factory::has_valid_avx;
-            if has_valid_avx() {
-                use crate::avx::AvxCdf97;
-                return Arc::new(AvxCdf97::default());
-            }
-        }
         Arc::new(Cdf97::<f64>::default())
     }
 

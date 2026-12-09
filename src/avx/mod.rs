@@ -26,45 +26,13 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-mod cdf53f;
 mod cdf53i;
-mod cdf97f;
 mod convolve1d_f32;
 mod convolve1d_f64;
+mod poly;
 mod util;
-mod wavelet10taps_f32;
-mod wavelet10taps_f64;
-mod wavelet12taps_f32;
-mod wavelet12taps_f64;
-mod wavelet16taps_f32;
-mod wavelet16taps_f64;
-mod wavelet2taps;
-mod wavelet4taps_f32;
-mod wavelet4taps_f64;
-mod wavelet6taps_f32;
-mod wavelet6taps_f64;
-mod wavelet8taps_f32;
-mod wavelet8taps_f64;
-mod wavelet_n_taps_f32;
-mod wavelet_n_taps_f64;
 
-pub(crate) use cdf53f::AvxCdf53;
 pub(crate) use cdf53i::AvxCdf53Integer;
-pub(crate) use cdf97f::AvxCdf97;
 pub(crate) use convolve1d_f32::AvxConvolution1dF32;
 pub(crate) use convolve1d_f64::AvxConvolution1dF64;
-pub(crate) use wavelet_n_taps_f32::AvxWaveletNTapsF32;
-pub(crate) use wavelet_n_taps_f64::AvxWaveletNTapsF64;
-pub(crate) use wavelet2taps::{AvxWavelet2TapsF32, AvxWavelet2TapsF64};
-pub(crate) use wavelet4taps_f32::AvxWavelet4TapsF32;
-pub(crate) use wavelet4taps_f64::AvxWavelet4TapsF64;
-pub(crate) use wavelet6taps_f32::AvxWavelet6TapsF32;
-pub(crate) use wavelet6taps_f64::AvxWavelet6TapsF64;
-pub(crate) use wavelet8taps_f32::AvxWavelet8TapsF32;
-pub(crate) use wavelet8taps_f64::AvxWavelet8TapsF64;
-pub(crate) use wavelet10taps_f32::AvxWavelet10TapsF32;
-pub(crate) use wavelet10taps_f64::AvxWavelet10TapsF64;
-pub(crate) use wavelet12taps_f32::AvxWavelet12TapsF32;
-pub(crate) use wavelet12taps_f64::AvxWavelet12TapsF64;
-pub(crate) use wavelet16taps_f32::AvxWavelet16TapsF32;
-pub(crate) use wavelet16taps_f64::AvxWavelet16TapsF64;
+pub(crate) use poly::{avx_lift_f32, avx_lift_f64, avx_poly_kernels_f32, avx_poly_kernels_f64};

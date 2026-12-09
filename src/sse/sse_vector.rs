@@ -42,6 +42,8 @@ pub(crate) struct SseVector {
     pub(crate) v: __m128,
 }
 
+// Helpers shared by the convolution kernels; not every one is used.
+#[allow(dead_code)]
 impl SseVector {
     #[inline]
     #[target_feature(enable = "sse4.1")]

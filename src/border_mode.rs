@@ -27,7 +27,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::WaveletSample;
-use crate::fast_divide::{DividerIsize, RemEuclidFast};
 use num_traits::AsPrimitive;
 use std::fmt::{Display, Formatter};
 
@@ -60,62 +59,68 @@ impl Display for BorderMode {
     }
 }
 
-impl BorderMode {
-    #[inline]
-    pub(crate) fn interpolate<T: WaveletSample>(
-        self,
-        arr: &[T],
-        position: isize,
-        start: isize,
-        end: isize,
-    ) -> T
-    where
-        f64: AsPrimitive<T>,
-    {
-        match self {
-            BorderMode::Clamp => {
-                let read_position = position.min(end - 1).max(start) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
+/// Maps an arbitrary position onto `0..n` according to the border mode.
+///
+/// In-bounds positions are returned as is; the common single-period overshoot
+/// is resolved with plain add/sub, a full periodic reduction is only used when
+/// the position lies further than one signal length away.
+/// Returns `None` for [`BorderMode::Zeros`] out-of-bounds positions.
+#[inline(always)]
+pub(crate) fn border_index(mode: BorderMode, p: isize, n: isize) -> Option<usize> {
+    if p >= 0 && p < n {
+        return Some(p as usize);
+    }
+    match mode {
+        BorderMode::Clamp => Some(if p < 0 { 0 } else { (n - 1) as usize }),
+        BorderMode::Wrap => Some(if p < 0 && p >= -n {
+            (p + n) as usize
+        } else if p >= n && p < 2 * n {
+            (p - n) as usize
+        } else {
+            p.rem_euclid(n) as usize
+        }),
+        BorderMode::Reflect => {
+            // fedcba|abcdefgh|hgfedcb
+            if p < 0 && p >= -n {
+                Some((-p - 1) as usize)
+            } else if p >= n && p < 2 * n {
+                Some((2 * n - 1 - p) as usize)
+            } else {
+                let period = 2 * n;
+                let q = p.rem_euclid(period);
+                Some(if q < n { q } else { period - 1 - q } as usize)
             }
-            BorderMode::Wrap => {
-                let read_position = position.rem_euclid(end) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Reflect => {
-                let read_position = (end - position.rem_euclid(end) - 1) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Reflect101 => {
-                let read_position = (end - position.rem_euclid(end - 1) - 1) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Zeros => 0f64.as_(),
         }
+        BorderMode::Reflect101 => {
+            // gfedcb|abcdefgh|gfedcba
+            if n == 1 {
+                return Some(0);
+            }
+            if p < 0 && p > -n {
+                Some((-p) as usize)
+            } else if p >= n && p < 2 * n - 1 {
+                Some((2 * n - 2 - p) as usize)
+            } else {
+                let period = 2 * (n - 1);
+                let q = p.rem_euclid(period);
+                Some(if q < n { q } else { period - q } as usize)
+            }
+        }
+        BorderMode::Zeros => None,
     }
 }
 
+#[allow(dead_code)]
 pub(crate) struct BorderInterpolation {
-    divider: DividerIsize,
     mode: BorderMode,
-    start: isize,
     end: isize,
 }
 
+#[allow(dead_code)]
 impl BorderInterpolation {
     pub(crate) fn new(mode: BorderMode, start: isize, end: isize) -> Self {
-        let divider = match mode {
-            BorderMode::Clamp => DividerIsize::new(1),
-            BorderMode::Wrap => DividerIsize::new(end),
-            BorderMode::Reflect => DividerIsize::new(end),
-            BorderMode::Reflect101 => DividerIsize::new(end),
-            BorderMode::Zeros => DividerIsize::new(1),
-        };
-        Self {
-            divider,
-            mode,
-            start,
-            end,
-        }
+        debug_assert_eq!(start, 0);
+        Self { mode, end }
     }
 
     #[inline(always)]
@@ -123,26 +128,10 @@ impl BorderInterpolation {
     where
         f64: AsPrimitive<T>,
     {
-        match self.mode {
-            BorderMode::Clamp => {
-                let read_position = position.min(self.end - 1).max(self.start) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Wrap => {
-                let read_position = position.rem_euclid(self.end) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Reflect => {
-                let read_position =
-                    (self.end - position.rem_euclid_fast(&self.divider) - 1) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Reflect101 => {
-                let read_position =
-                    (self.end - position.rem_euclid_fast(&self.divider) - 1) as usize;
-                unsafe { *arr.get_unchecked(read_position) }
-            }
-            BorderMode::Zeros => 0f64.as_(),
+        debug_assert!(self.end as usize <= arr.len());
+        match border_index(self.mode, position, self.end) {
+            Some(idx) => unsafe { *arr.get_unchecked(idx) },
+            None => 0f64.as_(),
         }
     }
 }

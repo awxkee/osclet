@@ -38,6 +38,8 @@ pub(crate) struct WasmVectorD {
     pub(crate) v: v128,
 }
 
+// Helpers shared by the convolution kernels; not every one is used.
+#[allow(dead_code)]
 impl WasmVectorD {
     /// Load 2 f64s from slice (replaces _mm_loadu_pd)
     #[inline]

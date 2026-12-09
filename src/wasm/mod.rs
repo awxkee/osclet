@@ -28,20 +28,10 @@
  */
 mod convolve1d_f32;
 mod convolve1d_f64;
+mod poly;
 mod wasm_vector;
 mod wasm_vector_d;
-mod wavelet2taps;
-mod wavelet4taps_f32;
-mod wavelet6taps_f32;
-mod wavelet8taps_f32;
-mod wavelet_n_taps_f32;
-mod wavelet_n_taps_f64;
 
 pub(crate) use convolve1d_f32::WasmConvolution1dF32;
 pub(crate) use convolve1d_f64::WasmConvolution1dF64;
-pub(crate) use wavelet_n_taps_f32::WasmWaveletNTapsF32;
-pub(crate) use wavelet_n_taps_f64::WasmWaveletNTapsF64;
-pub(crate) use wavelet2taps::{WasmWavelet2TapsF32, WasmWavelet2TapsF64};
-pub(crate) use wavelet4taps_f32::WasmWavelet4TapsF32;
-pub(crate) use wavelet6taps_f32::WasmWavelet6TapsF32;
-pub(crate) use wavelet8taps_f32::WasmWavelet8TapsF32;
+pub(crate) use poly::{wasm_lift_f32, wasm_lift_f64, wasm_poly_kernels_f32, wasm_poly_kernels_f64};

@@ -79,13 +79,14 @@ impl<T> DwtForwardExecutor<T> for CompletedDwtExecutor<T> {
     }
 }
 
-impl<T> DwtInverseExecutor<T> for CompletedDwtExecutor<T> {
+impl<T: Copy + Default> DwtInverseExecutor<T> for CompletedDwtExecutor<T> {
     fn execute_inverse(
         &self,
         approx: &[T],
         details: &[T],
         output: &mut [T],
     ) -> Result<(), OscletError> {
+        // Polyphase synthesis fully overwrites `output`, no zeroing needed.
         self.intercepted.execute_inverse(approx, details, output)
     }
 
@@ -94,7 +95,7 @@ impl<T> DwtInverseExecutor<T> for CompletedDwtExecutor<T> {
     }
 }
 
-impl<T> IncompleteDwtExecutor<T> for CompletedDwtExecutor<T> {
+impl<T: Copy + Default> IncompleteDwtExecutor<T> for CompletedDwtExecutor<T> {
     fn filter_length(&self) -> usize {
         self.filter_length
     }
@@ -105,86 +106,43 @@ where
     f64: AsPrimitive<T>,
 {
     fn dwt(&self, signal: &[T], level: usize) -> Result<Dwt<T>, OscletError> {
-        if level == 0 || level == 1 {
-            let dwt_size = self.intercepted.dwt_size(signal.len());
-            let mut approx = try_vec![T::default(); dwt_size.approx_length];
-            let mut details = try_vec![T::default(); dwt_size.details_length];
-
-            self.intercepted
-                .execute_forward(signal, &mut approx, &mut details)?;
-
-            Ok(Dwt {
-                approximations: approx,
-                details,
-            })
-        } else {
-            let mut current_signal = signal.to_vec();
-            let mut approx = vec![];
-            let mut details = vec![];
-
-            for _ in 0..level {
-                if self.filter_length > current_signal.len() {
-                    return Err(OscletError::BufferWasTooSmallForLevel);
-                }
-
-                let dwt_size = self.intercepted.dwt_size(current_signal.len());
-
-                approx = try_vec![T::default(); dwt_size.approx_length];
-                details = try_vec![T::default(); dwt_size.details_length];
-
-                // Forward DWT on current signal
-                self.intercepted
-                    .execute_forward(&current_signal, &mut approx, &mut details)?;
-
-                // Next level uses only the approximation
-                current_signal = approx.to_vec();
-            }
-
-            Ok(Dwt {
-                approximations: approx,
-                details,
-            })
-        }
+        let mut levels = self.multi_dwt(signal, level.max(1))?;
+        Ok(levels.levels.pop().unwrap())
     }
 
     fn multi_dwt(&self, signal: &[T], levels: usize) -> Result<MultiDwt<T>, OscletError> {
-        if levels == 0 || levels == 1 {
-            let dwt_size = self.intercepted.dwt_size(signal.len());
-            let mut approx = try_vec![T::default(); dwt_size.approx_length];
-            let mut details = try_vec![T::default(); dwt_size.details_length];
-
-            self.intercepted
-                .execute_forward(signal, &mut approx, &mut details)?;
-
-            return Ok(MultiDwt {
-                levels: vec![Dwt {
-                    approximations: approx,
-                    details,
-                }],
-            });
-        }
-
-        let mut current_signal = signal.to_vec();
-        let mut dwt_size = self.intercepted.dwt_size(current_signal.len());
-        let mut approx = try_vec![T::default(); dwt_size.approx_length];
-        let mut levels_store = Vec::with_capacity(levels);
+        let levels = levels.max(1);
+        let mut scratch =
+            try_vec![T::default(); self.intercepted.required_scratch_size(signal.len())];
+        let mut levels_store: Vec<Dwt<T>> = Vec::with_capacity(levels);
 
         for _ in 0..levels {
-            if self.filter_length > current_signal.len() {
+            // every level consumes the previous approximation, no copies needed
+            let input: &[T] = match levels_store.last() {
+                Some(prev) => &prev.approximations,
+                None => signal,
+            };
+            if levels > 1 && self.filter_length > input.len() {
                 return Err(OscletError::BufferWasTooSmallForLevel);
             }
 
-            dwt_size = self.intercepted.dwt_size(current_signal.len());
-
-            approx.resize(dwt_size.approx_length, T::default());
+            let dwt_size = self.intercepted.dwt_size(input.len());
+            let mut approx = try_vec![T::default(); dwt_size.approx_length];
             let mut details = try_vec![T::default(); dwt_size.details_length];
 
-            self.execute_forward(&current_signal, &mut approx, &mut details)?;
-
-            std::mem::swap(&mut current_signal, &mut approx);
+            let required = self.intercepted.required_scratch_size(input.len());
+            if scratch.len() < required {
+                scratch.resize(required, T::default());
+            }
+            self.intercepted.execute_forward_with_scratch(
+                input,
+                &mut approx,
+                &mut details,
+                &mut scratch,
+            )?;
 
             levels_store.push(Dwt {
-                approximations: current_signal.clone(),
+                approximations: approx,
                 details,
             });
         }
@@ -217,7 +175,7 @@ where
         if dwt.details.is_empty() || dwt.approximations.is_empty() {
             return Err(OscletError::ZeroedBaseSize);
         }
-        let mut current_approximations = dwt.approximations;
+        let current_approximations = dwt.approximations;
         let mut output = self.idwt(&DwtRef {
             approximations: current_approximations,
             details: dwt.details.last().unwrap(),
@@ -226,20 +184,43 @@ where
             return Ok(output);
         }
         let details_remainder = &dwt.details[..dwt.details.len() - 1];
-        current_approximations = &output;
+        // Two buffers sized up-front, alternating so that the last level lands
+        // in the larger one: no per-level allocations.
+        let mut sizes = Vec::with_capacity(details_remainder.len());
+        let mut cur_len = output.len();
         for details in details_remainder.iter().rev() {
-            if current_approximations.len() < details.len() {
-                return Err(OscletError::ApproxDetailsNotMatches(
-                    current_approximations.len(),
-                    details.len(),
-                ));
+            if cur_len < details.len() {
+                return Err(OscletError::ApproxDetailsNotMatches(cur_len, details.len()));
             }
-            output = self.idwt(&DwtRef {
-                approximations: &current_approximations[..details.len()],
-                details,
-            })?;
-            current_approximations = &output;
+            cur_len = self.intercepted.idwt_size(DwtSize {
+                approx_length: details.len(),
+                details_length: details.len(),
+            });
+            sizes.push(cur_len);
         }
+        let final_len = *sizes.last().unwrap();
+        let other_len = sizes.iter().rev().skip(1).copied().max().unwrap_or(0);
+        let mut big = try_vec![T::default(); final_len];
+        let mut small = try_vec![T::default(); other_len.max(output.len())];
+        let mut src_is_small = sizes.len() % 2 == 1;
+        {
+            let first = if src_is_small { &mut small } else { &mut big };
+            first[..output.len()].copy_from_slice(&output);
+        }
+        let mut src_len = output.len();
+        for (details, &dst_len) in details_remainder.iter().rev().zip(sizes.iter()) {
+            let (src, dst) = if src_is_small {
+                (&small[..src_len], &mut big[..dst_len])
+            } else {
+                (&big[..src_len], &mut small[..dst_len])
+            };
+            self.intercepted
+                .execute_inverse(&src[..details.len()], details, dst)?;
+            src_len = dst_len;
+            src_is_small = !src_is_small;
+        }
+        debug_assert!(!src_is_small && src_len == final_len);
+        output = big;
 
         Ok(output)
     }
@@ -248,7 +229,7 @@ where
 #[cfg(test)]
 mod tests {
     use crate::completed::CompletedDwtExecutor;
-    use crate::wavelet8taps::Wavelet8Taps;
+    use crate::poly::PolyDwt;
     use crate::{BorderMode, DaubechiesFamily, DwtExecutor, WaveletFilterProvider};
     use std::sync::Arc;
 
@@ -259,13 +240,9 @@ mod tests {
         for i in 0..data_length {
             input[i] = i as f32 / data_length as f32;
         }
-        let db4 = CompletedDwtExecutor::new(Arc::new(Wavelet8Taps::new(
+        let db4 = CompletedDwtExecutor::new(Arc::new(PolyDwt::<f32>::new(
             BorderMode::Wrap,
-            DaubechiesFamily::Db4
-                .get_wavelet()
-                .as_ref()
-                .try_into()
-                .unwrap(),
+            DaubechiesFamily::Db4.get_wavelet().as_ref(),
         )));
         let dwt = db4.dwt(&input, 1).unwrap();
 
@@ -287,13 +264,9 @@ mod tests {
         for i in 0..data_length {
             input[i] = i as f32 / data_length as f32;
         }
-        let db4 = CompletedDwtExecutor::new(Arc::new(Wavelet8Taps::new(
+        let db4 = CompletedDwtExecutor::new(Arc::new(PolyDwt::<f32>::new(
             BorderMode::Wrap,
-            DaubechiesFamily::Db4
-                .get_wavelet()
-                .as_ref()
-                .try_into()
-                .unwrap(),
+            DaubechiesFamily::Db4.get_wavelet().as_ref(),
         )));
         _ = db4.multi_dwt(&input, 4).unwrap();
     }

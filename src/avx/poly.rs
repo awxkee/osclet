@@ -32,6 +32,7 @@
 //! is built after runtime detection, which makes the intrinsic calls below
 //! sound; every load/store gets a whole array.
 use crate::lifting::define_lift_kernels;
+use crate::modwt::dilated::define_dilated_kernel;
 use crate::poly::define_poly_kernels;
 use crate::simd::{ScalarFma, SimdVec};
 use std::arch::x86_64::*;
@@ -41,6 +42,8 @@ use std::arch::x86_64::*;
 pub(crate) struct AvxF32(__m256);
 
 impl SimdVec<f32, 8> for AvxF32 {
+    const UNROLL_LIFT_FORWARD: bool = true;
+    const UNROLL_LIFT_INVERSE: bool = true;
     type Scalar = ScalarFma<f32>;
 
     #[inline(always)]
@@ -71,11 +74,12 @@ impl SimdVec<f32, 8> for AvxF32 {
     fn load_deinterleave(src: &[[f32; 8]; 2]) -> (Self, Self) {
         let (Self(a), Self(b)) = (Self::load(&src[0]), Self::load(&src[1]));
         unsafe {
-            // [a0 a2 b0 b2 | a4 a6 b4 b6] -> 64-bit lanes reordered to [0 2 1 3]
-            let e = _mm256_shuffle_ps::<0b10_00_10_00>(a, b);
-            let o = _mm256_shuffle_ps::<0b11_01_11_01>(a, b);
-            let e = _mm256_castpd_ps(_mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(e)));
-            let o = _mm256_castpd_ps(_mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(o)));
+            // Swapping halves first costs one operation per vector on every
+            // CPU, unlike a full 64-bit lane permute, and has less latency.
+            let lo = _mm256_permute2f128_ps::<0x20>(a, b);
+            let hi = _mm256_permute2f128_ps::<0x31>(a, b);
+            let e = _mm256_shuffle_ps::<0b10_00_10_00>(lo, hi);
+            let o = _mm256_shuffle_ps::<0b11_01_11_01>(lo, hi);
             (Self(e), Self(o))
         }
     }
@@ -92,6 +96,15 @@ impl SimdVec<f32, 8> for AvxF32 {
         Self(lo).store(&mut dst[0]);
         Self(hi).store(&mut dst[1]);
     }
+    #[inline(always)]
+    fn delay(self, prev: Self) -> Self {
+        unsafe {
+            // [p4..p7 | x0..x3], then shift each half up by one lane
+            let mid = _mm256_permute2f128_ps::<0x21>(prev.0, self.0);
+            let (x, mid) = (_mm256_castps_si256(self.0), _mm256_castps_si256(mid));
+            Self(_mm256_castsi256_ps(_mm256_alignr_epi8::<12>(x, mid)))
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -99,6 +112,8 @@ impl SimdVec<f32, 8> for AvxF32 {
 pub(crate) struct AvxF64(__m256d);
 
 impl SimdVec<f64, 4> for AvxF64 {
+    const UNROLL_LIFT_FORWARD: bool = true;
+    const UNROLL_LIFT_INVERSE: bool = true;
     type Scalar = ScalarFma<f64>;
 
     #[inline(always)]
@@ -129,8 +144,10 @@ impl SimdVec<f64, 4> for AvxF64 {
     fn load_deinterleave(src: &[[f64; 4]; 2]) -> (Self, Self) {
         let (Self(a), Self(b)) = (Self::load(&src[0]), Self::load(&src[1]));
         unsafe {
-            let e = _mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_unpacklo_pd(a, b));
-            let o = _mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_unpackhi_pd(a, b));
+            let lo = _mm256_permute2f128_pd::<0x20>(a, b);
+            let hi = _mm256_permute2f128_pd::<0x31>(a, b);
+            let e = _mm256_unpacklo_pd(lo, hi);
+            let o = _mm256_unpackhi_pd(lo, hi);
             (Self(e), Self(o))
         }
     }
@@ -147,6 +164,13 @@ impl SimdVec<f64, 4> for AvxF64 {
         Self(lo).store(&mut dst[0]);
         Self(hi).store(&mut dst[1]);
     }
+    #[inline(always)]
+    fn delay(self, prev: Self) -> Self {
+        unsafe {
+            let mid = _mm256_permute2f128_pd::<0x21>(prev.0, self.0);
+            Self(_mm256_shuffle_pd::<0b0101>(mid, self.0))
+        }
+    }
 }
 
 define_poly_kernels!(unsafe avx_poly_kernels_f32, f32, AvxF32 => 8, ["avx2", "fma"]);
@@ -154,3 +178,6 @@ define_poly_kernels!(unsafe avx_poly_kernels_f64, f64, AvxF64 => 4, ["avx2", "fm
 
 define_lift_kernels!(unsafe avx_lift_f32, f32, AvxF32 => 8, ["avx2", "fma"]);
 define_lift_kernels!(unsafe avx_lift_f64, f64, AvxF64 => 4, ["avx2", "fma"]);
+
+define_dilated_kernel!(unsafe avx_dilated_f32, f32, ["avx2", "fma"]);
+define_dilated_kernel!(unsafe avx_dilated_f64, f64, ["avx2", "fma"]);

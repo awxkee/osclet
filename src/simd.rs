@@ -66,6 +66,17 @@ pub(crate) trait SimdVec<S: Copy, const N: usize>: Copy {
     /// Output blocks per loop iteration: enough independent accumulator
     /// chains to hide FMA latency without spilling registers.
     const UNROLL: usize = 2;
+    /// Process four blocks for four-tap filters and runtime filters.
+    /// Both keep few coefficients live, leaving room for more accumulators.
+    const UNROLL_FOUR_TAP_AND_DYNAMIC: bool = false;
+    /// Run 20-tap filters with the fixed-length kernel. Its 40 coefficients
+    /// only fit in registers with lane indexed FMA; elsewhere they spill and
+    /// the runtime-length kernel is faster.
+    const FIXED_TWENTY_TAPS: bool = false;
+    /// Process four consecutive lifting blocks together to hide arithmetic
+    /// latency. Interleaved loads and stores have different costs.
+    const UNROLL_LIFT_FORWARD: bool = false;
+    const UNROLL_LIFT_INVERSE: bool = false;
     /// One lane flavor with identical rounding, used for tails.
     type Scalar: SimdVec<S, 1>;
 
@@ -80,6 +91,29 @@ pub(crate) trait SimdVec<S: Copy, const N: usize>: Copy {
     fn load_deinterleave(src: &[[S; N]; 2]) -> (Self, Self);
     /// Writes `[a0, b0, a1, b1, ...]`.
     fn store_interleave(a: Self, b: Self, dst: &mut [[S; N]; 2]);
+
+    /// Prepends the last lane of `prev` and drops the last lane of `self`.
+    /// This lowers to a single EXT on NEON, including for unaligned inputs.
+    #[inline(always)]
+    fn delay(self, prev: Self) -> Self
+    where
+        S: Default,
+    {
+        let mut lanes = [S::default(); N];
+        self.store(&mut lanes);
+        let mut delayed = [prev.last(); N];
+        delayed[1..].copy_from_slice(&lanes[..N - 1]);
+        Self::load(&delayed)
+    }
+    #[inline(always)]
+    fn last(self) -> S
+    where
+        S: Default,
+    {
+        let mut lanes = [S::default(); N];
+        self.store(&mut lanes);
+        lanes[N - 1]
+    }
 
     /// Prepares filter coefficients for [`SimdVec::mla_k`] / [`SimdVec::mul_k`].
     /// By default every coefficient gets its own broadcast vector; ISAs with
@@ -187,11 +221,15 @@ pub(crate) struct PortableX4<S>([S; 4]);
 impl<S: Copy + Add<S, Output = S> + Mul<S, Output = S> + MulAdd<S, Output = S>> SimdVec<S, 4>
     for PortableX4<S>
 {
+    // LLVM vectorizes the four-block f32 split well. Keep the inverse
+    // and wider f64 arithmetic in the smaller loop.
+    const UNROLL_LIFT_FORWARD: bool = size_of::<S>() == 4;
     type Scalar = PortableScalar<S>;
 
     #[inline(always)]
     fn splat(v: S) -> Self {
-        Self([v; 4])
+        // Explicit lanes avoid a memset_pattern16 call for constant gains on Darwin.
+        Self([v, v, v, v])
     }
     #[inline(always)]
     fn load(src: &[S; 4]) -> Self {

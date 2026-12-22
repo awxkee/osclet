@@ -29,38 +29,32 @@
 use crate::completed::CompletedDwtExecutor;
 use crate::convolve1d::Convolve1d;
 use crate::err::{OscletError, try_vec};
+use crate::modwt::dilated::DilatedKernel;
+use crate::threshold::ThresholdRule;
 use crate::util::Wavelet;
 use crate::{
-    Dwt, DwtExecutor, DwtForwardExecutor, DwtInverseExecutor, DwtRef, DwtSize,
+    BorderMode, Dwt, DwtExecutor, DwtForwardExecutor, DwtInverseExecutor, DwtRef, DwtSize,
     IncompleteDwtExecutor, MultiDwt, WaveletSample,
 };
 use num_traits::AsPrimitive;
-use std::fmt::Debug;
-use std::ops::{Add, Mul};
 use std::sync::Arc;
 
 /// Trait for performing **Maximal Overlap Discrete Wavelet Transform (MODWT)**
 /// and **Stationary Wavelet Transform (SWT)** on 1D signals.
 ///
-/// This trait defines both forward and inverse transforms operating without
-/// decimation, meaning all sub-bands preserve the original signal length.
-/// The exact behavior (MODWT vs SWT) depends on the implementation
-/// (e.g. normalization, filter shifting).
+/// Both transforms keep every band at the input length. Levels start at
+/// one, with zero accepted as an alias for one. Each successive level
+/// doubles the spacing between filter taps.
+///
+/// Use [`Self::multi_dwt`] and [`Self::multi_idwt`] to edit or reconstruct
+/// a full decomposition. With orthogonal filters, [`BorderMode::Wrap`]
+/// supports perfect reconstruction up to floating-point roundoff.
 pub trait MoDwtExecutor<T> {
-    /// Executes a single-level forward MODWT/SWT decomposition into preallocated buffers.
+    /// Decomposes the original signal through `level` and writes only the
+    /// final approximation and details. Both buffers must match `input.len()`.
     ///
-    /// This is a low-level API intended for performance-sensitive code where
-    /// memory reuse is required. No allocations are performed.
-    ///
-    /// # Parameters
-    /// - `input`: Slice containing the input signal.
-    /// - `approximation`: Mutable slice to store the approximation (low-pass) coefficients.
-    /// - `details`: Mutable slice to store the detail (high-pass) coefficients.
-    /// - `level`: The decomposition level (starting from 1).
-    ///
-    /// # Returns
-    /// - `Ok(())` on success.
-    /// - `Err(OscletError)` if buffer sizes, level, or configuration are invalid.
+    /// Level one needs no allocation. Higher levels reuse one temporary
+    /// signal buffer and skip computing intermediate detail bands.
     fn dwt_execute(
         &self,
         input: &[T],
@@ -69,49 +63,20 @@ pub trait MoDwtExecutor<T> {
         level: usize,
     ) -> Result<(), OscletError>;
 
-    /// Computes a single-level MODWT/SWT decomposition of the input signal.
-    ///
-    /// This is a convenience wrapper around [`Self::dwt_execute`] that allocates
-    /// the output buffers automatically.
-    ///
-    /// # Parameters
-    /// - `input`: Slice containing the input signal.
-    /// - `level`: The decomposition level (starting from 1).
-    ///
-    /// # Returns
-    /// A [`Dwt`] containing the approximation and detail coefficients at the
-    /// specified level, or an [`OscletError`] if computation fails.
+    /// Allocates the output buffers and returns the final pair of bands
+    /// computed by [`Self::dwt_execute`].
     fn dwt(&self, input: &[T], level: usize) -> Result<Dwt<T>, OscletError>;
 
-    /// Computes a multi-level MODWT decomposition of the input signal.
-    ///
-    /// # Parameters
-    /// - `input`: Slice containing the input signal.
-    /// - `level`: The number of decomposition levels to compute.
-    ///
-    /// # Returns
-    /// A `Result` containing a `MultiDwt<T>` representing all levels of wavelet
-    /// and scaling coefficients, or an `OscletError` if computation fails.
+    /// Returns the approximation and details for each level in ascending
+    /// order, starting with level one.
     fn multi_dwt(&self, input: &[T], level: usize) -> Result<MultiDwt<T>, OscletError>;
 
-    /// Performs a single-level inverse Maximal Overlap Discrete Wavelet Transform (IMODWT).
+    /// Reconstructs one MODWT/SWT level into `output` without allocating.
+    /// The two input bands and `output` must have equal length. The scratch
+    /// buffer must hold at least `output.len()` samples.
     ///
-    /// This method reconstructs the signal from one decomposition level of approximation
-    /// and detail coefficients stored in a [`DwtRef`] structure.
-    ///
-    /// # Parameters
-    /// - `input`: The [`DwtRef`] structure containing approximation and detail coefficients for the given level.
-    /// - `output`: Mutable slice that will hold the reconstructed signal. Must have the same length as the input signal.
-    /// - `scratch`: Temporary working buffer used for intermediate computations to avoid additional allocations, must match output size.
-    /// - `level`: The decomposition level to reconstruct (starting from 1).
-    ///
-    /// # Returns
-    /// - `Ok(())` if the reconstruction succeeds.
-    /// - `Err(OscletError)` if buffer sizes or configuration are invalid.
-    ///
-    /// # Notes
-    /// This function performs a single reconstruction step. To fully reconstruct
-    /// a multi-level MODWT, use [`Self::idwt`] or [`Self::multi_idwt`].
+    /// Level one produces the reconstructed signal. Higher levels produce
+    /// the approximation for the preceding level.
     fn idwt_execute(
         &self,
         input: &DwtRef<'_, T>,
@@ -120,230 +85,242 @@ pub trait MoDwtExecutor<T> {
         level: usize,
     ) -> Result<(), OscletError>;
 
-    /// Performs a full multi-level inverse MODWT reconstruction.
-    ///
-    /// This method reconstructs the original signal from all decomposition levels
-    /// of a single MODWT decomposition stored in a [`Dwt`] structure.
-    ///
-    /// # Parameters
-    /// - `input`: The [`Dwt`] structure containing all decomposition levels.
-    /// - `levels`: The number of levels to reconstruct. Typically matches the number of levels used in decomposition.
-    ///
-    /// # Returns
-    /// - `Ok(Vec<T>)` containing the fully reconstructed signal.
-    /// - `Err(OscletError)` if the reconstruction fails.
-    ///
-    /// # Notes
-    /// This is a convenience method that internally calls [`Self::idwt_execute`]
-    /// in reverse order across all levels.
-    fn idwt(&self, input: &DwtRef<'_, T>, levels: usize) -> Result<Vec<T>, OscletError>;
+    /// Allocates output and scratch buffers and reconstructs a single pair
+    /// at `level`, as in [`Self::idwt_execute`]. Use [`Self::multi_idwt`]
+    /// for a full reconstruction from multiple levels.
+    fn idwt(&self, input: &DwtRef<'_, T>, level: usize) -> Result<Vec<T>, OscletError>;
 
-    /// Performs a full inverse reconstruction from a multi-resolution MODWT decomposition.
-    ///
-    /// This method takes a [`MultiDwt`] structure, containing approximations and details
-    /// at each level, and reconstructs the full-length time-domain signal.
-    ///
-    /// # Parameters
-    /// - `input`: The [`MultiDwt`] structure containing multiple decomposition levels.
-    ///
-    /// # Returns
-    /// - `Ok(Vec<T>)` containing the reconstructed signal.
-    /// - `Err(OscletError)` if any of the internal levels are inconsistent or invalid.
-    ///
-    /// # Notes
-    /// Unlike [`Self::idwt`], this version is designed for multi-level, explicitly
-    /// separated decompositions where each level is stored independently.
+    /// Reconstructs a full signal from the deepest approximation and the
+    /// details at every level. Intermediate approximations are recomputed
+    /// so that edits to deeper bands propagate to the final result.
+    /// All stored bands must have the same length.
     fn multi_idwt(&self, input: &MultiDwt<T>) -> Result<Vec<T>, OscletError>;
 
-    /// Returns the length of the wavelet filter used by this executor.
+    /// Splits a decomposition into one signal per scale, as in [`Mra`].
     ///
-    /// # Returns
-    /// The number of coefficients in the underlying wavelet filter.
+    /// The components always add up to [`Self::multi_idwt`] of the same bands.
+    /// With orthogonal filters and [`BorderMode::Wrap`] that is the original
+    /// signal; with other modes it differs near the borders, see
+    /// [`Self::mra_mirrored`]. Bands may be edited first, for example to look
+    /// at the components of a denoised signal. Stored approximations other
+    /// than the deepest are ignored.
+    fn mra(&self, bands: &MultiDwt<T>) -> Result<Mra<T>, OscletError>;
+
+    /// Decomposes `signal` and splits it into one signal per scale without
+    /// the jump that [`BorderMode::Wrap`] makes between its two ends.
+    ///
+    /// The signal is followed by its mirror image and that double length is
+    /// treated as periodic, whatever border mode this executor has. With
+    /// orthogonal filters the components add up to `signal` exactly, up to
+    /// roundoff. This takes about twice the time and memory of [`Self::mra`].
+    fn mra_mirrored(&self, signal: &[T], level: usize) -> Result<Mra<T>, OscletError>;
+
+    /// Wavelet variance of every level, finest first. It shows which scales
+    /// hold the variation of the signal.
+    fn variance(&self, bands: &MultiDwt<T>) -> Result<Vec<LevelVariance>, OscletError>;
+
+    /// Estimates the standard deviation of white Gaussian noise in the signal
+    /// from the finest details, see [`noise_sigma`](crate::noise_sigma).
+    fn noise_sigma(&self, bands: &MultiDwt<T>) -> Result<f64, OscletError>;
+
+    /// Applies a threshold to the details of every level in place, see
+    /// [`shrink`](crate::shrink). [`Self::multi_idwt`] then gives the denoised
+    /// signal and [`Self::mra`] its components.
+    ///
+    /// `threshold` is in units of the signal, such as
+    /// [`universal_threshold`](crate::universal_threshold) of
+    /// [`Self::noise_sigma`]. It is scaled to the noise each level holds, so
+    /// MODWT and SWT give the same result.
+    ///
+    /// ```
+    /// use osclet::{BorderMode, DaubechiesFamily, Osclet, ThresholdRule, universal_threshold};
+    /// use std::sync::Arc;
+    ///
+    /// let signal: Vec<f64> = (0..512).map(|i| (i as f64 * 0.02).sin()).collect();
+    /// let modwt = Osclet::make_modwt_f64(Arc::new(DaubechiesFamily::Db4), BorderMode::Wrap)?;
+    /// let mut bands = modwt.multi_dwt(&signal, 4)?;
+    /// let threshold = universal_threshold(modwt.noise_sigma(&bands)?, signal.len());
+    /// modwt.shrink(&mut bands, threshold, ThresholdRule::Soft)?;
+    /// let denoised = modwt.multi_idwt(&bands)?;
+    /// assert_eq!(denoised.len(), signal.len());
+    /// # Ok::<(), osclet::OscletError>(())
+    /// ```
+    fn shrink(
+        &self,
+        bands: &mut MultiDwt<T>,
+        threshold: T,
+        rule: ThresholdRule,
+    ) -> Result<(), OscletError>;
+
+    /// Returns the number of filter coefficients before dilation.
     fn filter_length(&self) -> usize;
 
-    /// Converts this MODWT/SWT executor into a standard decimated DWT executor.
-    ///
-    /// This allows reuse of the same wavelet filter and configuration in
-    /// non-redundant (downsampled) transforms.
-    ///
-    /// # Returns
-    /// An [`Arc`] to a [`DwtExecutor`] sharing the same wavelet definition.
+    /// Exposes level one through the [`DwtExecutor`] interface. Both bands
+    /// retain the full input length.
     fn to_dwt(self: Arc<Self>) -> Arc<dyn DwtExecutor<T> + Send + Sync>;
 }
 
+pub(crate) mod dilated;
+mod mra;
+mod variance;
+pub use mra::Mra;
+pub use variance::LevelVariance;
+#[cfg(test)]
+mod reference;
+
 pub(crate) struct MoDwtHandler<T> {
-    pub(crate) h: Vec<T>,
-    pub(crate) g: Vec<T>,
-    pub(crate) convolution: Box<dyn Convolve1d<T> + Send + Sync>,
-    pub(crate) stationary_wavelet_transform: bool,
+    filters: Wavelet<T>,
+    convolution: Box<dyn Convolve1d<T> + Send + Sync>,
+    dilated: DilatedKernel<T>,
+    border_mode: BorderMode,
+    stationary: bool,
 }
 
 impl<T: WaveletSample> MoDwtHandler<T> {
-    pub(crate) fn new(
-        wavelet: Wavelet<T>,
-        convolution: Box<dyn Convolve1d<T> + Send + Sync>,
-    ) -> Self {
-        let h = wavelet
-            .dec_lo
-            .iter()
-            .map(|&x| x * T::FRAC_SQRT2)
-            .collect::<Vec<_>>();
-
-        let g = wavelet
-            .dec_hi
-            .iter()
-            .map(|&x| x * T::FRAC_SQRT2)
-            .collect::<Vec<_>>();
-
+    pub(crate) fn new(mut filters: Wavelet<T>, border_mode: BorderMode) -> Self {
+        for filter in [
+            &mut filters.dec_lo,
+            &mut filters.dec_hi,
+            &mut filters.rec_lo,
+            &mut filters.rec_hi,
+        ] {
+            for c in filter {
+                *c = *c * T::FRAC_SQRT2;
+            }
+        }
         Self {
-            h,
-            g,
-            convolution,
-            stationary_wavelet_transform: false,
+            stationary: false,
+            ..Self::new_stationary(filters, border_mode)
         }
     }
 
-    pub(crate) fn new_stationary(
-        wavelet: Wavelet<T>,
-        convolution: Box<dyn Convolve1d<T> + Send + Sync>,
-    ) -> Self {
-        let h = wavelet.dec_lo.to_vec();
-        let g = wavelet.dec_hi.to_vec();
-
+    pub(crate) fn new_stationary(filters: Wavelet<T>, border_mode: BorderMode) -> Self {
         Self {
-            h,
-            g,
-            convolution,
-            stationary_wavelet_transform: true,
+            filters,
+            convolution: T::make_convolution_1d(border_mode),
+            dilated: T::dilated_kernel(),
+            border_mode,
+            stationary: true,
         }
     }
-}
 
-impl<T: WaveletSample> MoDwtHandler<T>
-where
-    f64: AsPrimitive<T>,
-{
-    fn circular_convolve(
+    /// Check the largest offset up front, including the output position.
+    fn stride(&self, level: usize, n: usize) -> Result<usize, OscletError> {
+        let shift = u32::try_from(level.saturating_sub(1)).map_err(|_| OscletError::Overflow)?;
+        let stride = 1usize.checked_shl(shift).ok_or(OscletError::Overflow)?;
+        if stride > (isize::MAX as usize - n) / (self.filters.dec_lo.len() - 1) {
+            return Err(OscletError::Overflow);
+        }
+        Ok(stride)
+    }
+
+    fn filter(
         &self,
         input: &[T],
         output: &mut [T],
-        kernel: &[T],
-        level: usize,
+        taps: &[T],
+        stride: usize,
+        center: usize,
+        mode: BorderMode,
     ) -> Result<(), OscletError> {
-        let stride = 1usize << (level.saturating_sub(1));
-        let mut new_kernel = try_vec![T::default(); kernel.len() * stride];
-
-        for (&h, dst) in kernel.iter().zip(new_kernel.iter_mut().step_by(stride)) {
-            *dst = h;
+        // Retain the specialized dense kernels when they need no padding buffer.
+        if stride == 1 && input.len() > taps.len() && mode == self.border_mode {
+            let offset = (taps.len() / 2) as isize - 1 - center as isize;
+            let size = self
+                .convolution
+                .scratch_size(input.len(), taps.len(), offset);
+            if size == 0 {
+                return self
+                    .convolution
+                    .convolve(input, output, &mut [], taps, offset);
+            }
         }
-
-        new_kernel = new_kernel.into_iter().rev().collect();
-
-        let filter_offset = if self.stationary_wavelet_transform {
-            0
-        } else {
-            // shifter filter is required for MODWT
-            -(new_kernel.len() as isize / 2)
-        };
-
-        let scratch_size =
-            self.convolution
-                .scratch_size(input.len(), new_kernel.len(), filter_offset);
-
-        let mut scratch = try_vec![T::default(); scratch_size];
-
-        self.convolution
-            .convolve(input, output, &mut scratch, &new_kernel, filter_offset)?;
-
+        self.dilated
+            .convolve(input, output, taps, stride, center, mode);
         Ok(())
     }
-}
 
-impl<T: Copy + 'static + Debug + Default + Mul<T, Output = T> + Add<T, Output = T>> MoDwtHandler<T>
-where
-    f64: AsPrimitive<T>,
-{
-    #[allow(clippy::too_many_arguments)]
-    fn circular_convolve_synthesize(
+    // Analysis visits the decomposition taps in reverse order, already
+    // available as rec_lo and rec_hi. SWT shifts both bands by half a filter.
+    fn analyze(
         &self,
-        input_h: &[T],
-        input_g: &[T],
-        output: &mut [T],
-        scratch: &mut [T],
-        h_kernel: &[T],
-        g_kernel: &[T],
-        level: usize,
+        input: &[T],
+        approx: &mut [T],
+        details: Option<&mut [T]>,
+        stride: usize,
+        mode: BorderMode,
     ) -> Result<(), OscletError> {
-        let stride = 1usize << (level.saturating_sub(1));
-        let mut new_h_kernel = try_vec![T::default(); h_kernel.len() * stride];
-        let mut new_g_kernel = try_vec![T::default(); g_kernel.len() * stride];
-
-        for (((&h, &g), h_dst), g_dst) in h_kernel
-            .iter()
-            .zip(g_kernel.iter())
-            .zip(new_h_kernel.iter_mut().step_by(stride))
-            .zip(new_g_kernel.iter_mut().step_by(stride))
-        {
-            *h_dst = h;
-            *g_dst = g;
+        let center = self.analysis_center();
+        self.filter(input, approx, &self.filters.rec_lo, stride, center, mode)?;
+        if let Some(d) = details {
+            self.filter(input, d, &self.filters.rec_hi, stride, center, mode)?;
         }
-
-        // filters here is supposed to be reversed ones
-        let filter_center_offset_h = if self.stationary_wavelet_transform {
-            -1
-        } else {
-            // filter shifter is required for MODWT
-            (new_h_kernel.len() as isize - 1) / 2
-        };
-        let filter_center_offset_g = if self.stationary_wavelet_transform {
-            -1
-        } else {
-            // filter shifter is required for MODWT
-            (new_g_kernel.len() as isize - 1) / 2
-        };
-
-        let h_convolution_scratch_size = self.convolution.scratch_size(
-            input_h.len(),
-            new_h_kernel.len(),
-            filter_center_offset_h,
-        );
-        let v_convolution_scratch_size = self.convolution.scratch_size(
-            input_h.len(),
-            new_g_kernel.len(),
-            filter_center_offset_g,
-        );
-
-        let mut total_scratch =
-            try_vec![T::default(); h_convolution_scratch_size + v_convolution_scratch_size];
-
-        let (h_scratch, v_scratch) = total_scratch.split_at_mut(h_convolution_scratch_size);
-
-        self.convolution.convolve(
-            input_h,
-            output,
-            h_scratch,
-            &new_h_kernel,
-            filter_center_offset_h,
-        )?;
-        self.convolution.convolve(
-            input_g,
-            scratch,
-            v_scratch,
-            &new_g_kernel,
-            filter_center_offset_g,
-        )?;
-
-        if self.stationary_wavelet_transform {
-            for (dst, src) in output.iter_mut().zip(scratch.iter()) {
-                *dst = (*dst + *src) * 0.5f64.as_();
-            }
-        } else {
-            for (dst, src) in output.iter_mut().zip(scratch.iter()) {
-                *dst = *dst + *src;
-            }
-        }
-
         Ok(())
+    }
+
+    fn analysis_center(&self) -> usize {
+        let n = self.filters.rec_lo.len();
+        if self.stationary { n / 2 - 1 } else { n - 1 }
+    }
+
+    fn synthesis_center(&self) -> usize {
+        if self.stationary {
+            self.filters.dec_lo.len() / 2
+        } else {
+            0
+        }
+    }
+
+    fn decompose(
+        &self,
+        input: &[T],
+        level: usize,
+        mode: BorderMode,
+    ) -> Result<MultiDwt<T>, OscletError> {
+        if input.is_empty() {
+            return Err(OscletError::ZeroedBaseSize);
+        }
+        self.stride(level, input.len())?;
+        let mut levels: Vec<Dwt<T>> = Vec::with_capacity(level.max(1));
+        for j in 0..level.max(1) {
+            let src = levels.last().map_or(input, |prev| &prev.approximations);
+            let mut approximations = try_vec![T::default(); input.len()];
+            let mut details = try_vec![T::default(); input.len()];
+            self.analyze(src, &mut approximations, Some(&mut details), 1 << j, mode)?;
+            levels.push(Dwt {
+                approximations,
+                details,
+            });
+        }
+        Ok(MultiDwt { levels })
+    }
+
+    /// Checks that all bands have the same length and the dilation fits.
+    /// Returns that length, or zero without any levels.
+    fn checked_length(&self, bands: &MultiDwt<T>) -> Result<usize, OscletError> {
+        let Some(deepest) = bands.levels.last() else {
+            return Ok(0);
+        };
+        let n = deepest.approximations.len();
+        if n == 0 {
+            return Err(OscletError::ZeroedBaseSize);
+        }
+        self.stride(bands.levels.len(), n)?;
+        for band in &bands.levels {
+            if band.approximations.len() != band.details.len() {
+                return Err(OscletError::ApproxDetailsNotMatches(
+                    band.approximations.len(),
+                    band.details.len(),
+                ));
+            }
+            if band.approximations.len() != n {
+                return Err(OscletError::ApproxSizeNotMatches(
+                    band.approximations.len(),
+                    n,
+                ));
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -376,23 +353,24 @@ where
             ));
         }
 
-        if level == 0 {
-            self.circular_convolve(input, approximation, &self.h, level + 1)?;
-            self.circular_convolve(input, detail, &self.g, level + 1)?;
-
-            Ok(())
-        } else {
-            let mut input_proxy = input.to_vec();
-
-            for j in 0..level {
-                self.circular_convolve(&input_proxy, approximation, &self.h, j + 1)?;
-                self.circular_convolve(&input_proxy, detail, &self.g, j + 1)?;
-
-                input_proxy = approximation.to_vec();
-            }
-
-            Ok(())
+        let stride = self.stride(level, input.len())?;
+        if stride == 1 {
+            return self.analyze(input, approximation, Some(detail), stride, self.border_mode);
         }
+
+        // Only the last stage needs details. Alternate the approximation
+        // buffer with one temporary, ending just before the last stage in tmp.
+        let mut tmp = try_vec![T::default(); input.len()];
+        let (mut current, mut next) = (tmp.as_mut_slice(), &mut *approximation);
+        if level % 2 == 1 {
+            std::mem::swap(&mut current, &mut next);
+        }
+        self.analyze(input, current, None, 1, self.border_mode)?;
+        for j in 1..level - 1 {
+            self.analyze(current, next, None, 1 << j, self.border_mode)?;
+            std::mem::swap(&mut current, &mut next);
+        }
+        self.analyze(&tmp, approximation, Some(detail), stride, self.border_mode)
     }
 
     fn dwt(&self, input: &[T], level: usize) -> Result<Dwt<T>, OscletError> {
@@ -406,38 +384,7 @@ where
     }
 
     fn multi_dwt(&self, input: &[T], level: usize) -> Result<MultiDwt<T>, OscletError> {
-        let mut approx = try_vec![T::default(); input.len()];
-        let mut details = try_vec![T::default(); input.len()];
-
-        if level == 0 {
-            self.circular_convolve(input, &mut approx, &self.h, level + 1)?;
-            self.circular_convolve(input, &mut details, &self.g, level + 1)?;
-
-            Ok(MultiDwt {
-                levels: vec![Dwt {
-                    approximations: approx,
-                    details,
-                }],
-            })
-        } else {
-            let mut delegated_input = input.to_vec();
-
-            let mut levels = Vec::with_capacity(level);
-
-            for j in 0..level {
-                self.circular_convolve(&delegated_input, &mut approx, &self.h, j + 1)?;
-                self.circular_convolve(&delegated_input, &mut details, &self.g, j + 1)?;
-
-                levels.push(Dwt {
-                    approximations: approx.to_vec(),
-                    details: details.to_vec(),
-                });
-
-                delegated_input = approx.to_vec();
-            }
-
-            Ok(MultiDwt { levels })
-        }
+        self.decompose(input, level, self.border_mode)
     }
 
     fn idwt_execute(
@@ -469,20 +416,38 @@ where
             return Err(OscletError::ScratchSize(output.len(), scratch.len()));
         }
 
-        self.circular_convolve_synthesize(
+        let stride = self.stride(level, output.len())?;
+        let center = self.synthesis_center();
+        let scratch = &mut scratch[..output.len()];
+        self.filter(
             input.approximations,
-            input.details,
             output,
-            scratch,
-            &self.h,
-            &self.g,
-            level,
+            &self.filters.dec_lo,
+            stride,
+            center,
+            self.border_mode,
         )?;
-
+        self.filter(
+            input.details,
+            scratch,
+            &self.filters.dec_hi,
+            stride,
+            center,
+            self.border_mode,
+        )?;
+        if self.stationary {
+            for (dst, &src) in output.iter_mut().zip(scratch.iter()) {
+                *dst = (*dst + src) * 0.5f64.as_();
+            }
+        } else {
+            for (dst, &src) in output.iter_mut().zip(scratch.iter()) {
+                *dst = *dst + src;
+            }
+        }
         Ok(())
     }
 
-    fn idwt(&self, input: &DwtRef<'_, T>, levels: usize) -> Result<Vec<T>, OscletError> {
+    fn idwt(&self, input: &DwtRef<'_, T>, level: usize) -> Result<Vec<T>, OscletError> {
         if input.details.len() != input.approximations.len() {
             return Err(OscletError::ApproxDetailsNotMatches(
                 input.approximations.len(),
@@ -491,41 +456,66 @@ where
         }
         let mut output = try_vec![T::default(); input.details.len()];
         let mut scratch = try_vec![T::default(); output.len()];
-        for j in (0..levels.max(1)).rev() {
-            self.idwt_execute(input, &mut output, &mut scratch, j + 1)?;
-        }
+        self.idwt_execute(input, &mut output, &mut scratch, level)?;
         Ok(output)
     }
 
     fn multi_idwt(&self, input: &MultiDwt<T>) -> Result<Vec<T>, OscletError> {
-        if input.levels.is_empty() {
-            return Ok(vec![]);
-        }
-        let base_len = input.levels[0].details.len();
-        let mut output = try_vec![T::default(); input.levels[0].details.len()];
-        let mut scratch = try_vec![T::default(); output.len()];
-        for j in (0..input.levels.len()).rev() {
-            let level = &input.levels[j];
-            let h = &level.approximations;
-            let g = &level.details;
-            if h.len() != g.len() || h.len() != base_len {
-                return Err(OscletError::ApproxDetailsNotMatches(h.len(), g.len()));
+        let Some((deepest, rest)) = input.levels.split_last() else {
+            return Ok(Vec::new());
+        };
+        let n = self.checked_length(input)?;
+        let mut current = try_vec![T::default(); n];
+        let mut scratch = try_vec![T::default(); n];
+        self.idwt_execute(
+            &deepest.to_ref(),
+            &mut current,
+            &mut scratch,
+            input.levels.len(),
+        )?;
+        if !rest.is_empty() {
+            let mut next = try_vec![T::default(); n];
+            for (j, band) in rest.iter().enumerate().rev() {
+                // Each step reconstructs the next finer approximation. The
+                // stored intermediate approximations predate any band edits.
+                let pair = DwtRef {
+                    approximations: &current,
+                    details: &band.details,
+                };
+                self.idwt_execute(&pair, &mut next, &mut scratch, j + 1)?;
+                std::mem::swap(&mut current, &mut next);
             }
-            self.idwt_execute(
-                &DwtRef {
-                    approximations: h,
-                    details: g,
-                },
-                &mut output,
-                &mut scratch,
-                j + 1,
-            )?;
         }
-        Ok(output)
+        Ok(current)
+    }
+
+    fn mra(&self, bands: &MultiDwt<T>) -> Result<Mra<T>, OscletError> {
+        self.components(bands, self.border_mode)
+    }
+
+    fn mra_mirrored(&self, signal: &[T], level: usize) -> Result<Mra<T>, OscletError> {
+        self.mirrored_components(signal, level)
+    }
+
+    fn variance(&self, bands: &MultiDwt<T>) -> Result<Vec<LevelVariance>, OscletError> {
+        self.level_variances(bands)
+    }
+
+    fn noise_sigma(&self, bands: &MultiDwt<T>) -> Result<f64, OscletError> {
+        self.signal_noise_sigma(bands)
+    }
+
+    fn shrink(
+        &self,
+        bands: &mut MultiDwt<T>,
+        threshold: T,
+        rule: ThresholdRule,
+    ) -> Result<(), OscletError> {
+        self.shrink_details(bands, threshold, rule)
     }
 
     fn filter_length(&self) -> usize {
-        self.h.len()
+        self.filters.dec_lo.len()
     }
 
     fn to_dwt(self: Arc<Self>) -> Arc<dyn DwtExecutor<T> + Send + Sync> {
@@ -600,7 +590,7 @@ where
     f64: AsPrimitive<T>,
 {
     fn filter_length(&self) -> usize {
-        self.g.len()
+        self.filters.dec_hi.len()
     }
 }
 
@@ -619,7 +609,6 @@ impl Sqrt2Provider<f64> for f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::convolve1d::ConvolveFactory;
     use crate::util::fill_wavelet;
     use crate::{BorderMode, DaubechiesFamily, WaveletFilterProvider};
     #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
@@ -669,9 +658,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db2.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 0).unwrap();
 
@@ -738,9 +727,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db2.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 0).unwrap();
 
@@ -806,9 +795,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new_stationary(
+        let handler = MoDwtHandler::<f64>::new_stationary(
             fill_wavelet(&DaubechiesFamily::Db2.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 1).unwrap();
 
@@ -888,9 +877,9 @@ mod tests {
         let modes = [BorderMode::Wrap];
 
         for mode in modes.iter() {
-            let handler = MoDwtHandler::new_stationary(
+            let handler = MoDwtHandler::<f64>::new_stationary(
                 fill_wavelet(&DaubechiesFamily::Db3.get_wavelet()).unwrap(),
-                f64::make_convolution_1d(*mode),
+                *mode,
             );
             let result = handler.dwt(&input, 1).unwrap();
             let inverse = handler.idwt(&result.to_ref(), 1).unwrap();
@@ -962,9 +951,9 @@ mod tests {
         let modes = [BorderMode::Wrap];
 
         for mode in modes.iter() {
-            let handler = MoDwtHandler::new(
+            let handler = MoDwtHandler::<f64>::new(
                 fill_wavelet(&DaubechiesFamily::Db13.get_wavelet()).unwrap(),
-                f64::make_convolution_1d(*mode),
+                *mode,
             );
             let result = handler.dwt(&input, 1).unwrap();
             let inverse = handler.idwt(&result.to_ref(), 1).unwrap();
@@ -1024,9 +1013,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db3.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 0).unwrap();
         result.details.iter().enumerate().for_each(|(i, x)| {
@@ -1091,9 +1080,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db4.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 0).unwrap();
         result.details.iter().enumerate().for_each(|(i, x)| {
@@ -1158,9 +1147,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db3.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 3).unwrap();
         result.details.iter().enumerate().for_each(|(i, x)| {
@@ -1227,9 +1216,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3, 2.5,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db3.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 0).unwrap();
         result.details.iter().enumerate().for_each(|(i, x)| {
@@ -1296,9 +1285,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3, 2.5,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db1.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 0).unwrap();
         result.details.iter().enumerate().for_each(|(i, x)| {
@@ -1363,9 +1352,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db2.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.dwt(&input, 1).unwrap();
         result.details.iter().enumerate().for_each(|(i, x)| {
@@ -1402,9 +1391,9 @@ mod tests {
             1.0, 2.0, 3.0, 4.0, 2.0, 1.0, 0.0, 1.0, 2.4, 6.5, 2.4, 6.4, 5.2, 0.6, 0.5, 1.3,
         ];
 
-        let handler = MoDwtHandler::new(
+        let handler = MoDwtHandler::<f64>::new(
             fill_wavelet(&DaubechiesFamily::Db2.get_wavelet()).unwrap(),
-            f64::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.multi_dwt(&input, 3).unwrap();
         let inverse = handler.multi_idwt(&result).unwrap();
@@ -1427,7 +1416,7 @@ mod tests {
 
         let handler = MoDwtHandler::<f32>::new(
             fill_wavelet(&DaubechiesFamily::Db2.get_wavelet()).unwrap(),
-            f32::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.multi_dwt(&input, 3).unwrap();
         let inverse = handler.multi_idwt(&result).unwrap();
@@ -1453,7 +1442,7 @@ mod tests {
 
         let handler = MoDwtHandler::<f32>::new(
             fill_wavelet(&DaubechiesFamily::Db3.get_wavelet()).unwrap(),
-            f32::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.multi_dwt(&input, 3).unwrap();
         let inverse = handler.multi_idwt(&result).unwrap();
@@ -1479,7 +1468,7 @@ mod tests {
 
         let handler = MoDwtHandler::<f32>::new(
             fill_wavelet(&DaubechiesFamily::Db4.get_wavelet()).unwrap(),
-            f32::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.multi_dwt(&input, 3).unwrap();
         let inverse = handler.multi_idwt(&result).unwrap();
@@ -1505,7 +1494,7 @@ mod tests {
 
         let handler = MoDwtHandler::<f32>::new(
             fill_wavelet(&DaubechiesFamily::Db8.get_wavelet()).unwrap(),
-            f32::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.multi_dwt(&input, 3).unwrap();
         let inverse = handler.multi_idwt(&result).unwrap();
@@ -1532,7 +1521,7 @@ mod tests {
 
         let handler = MoDwtHandler::<f32>::new(
             fill_wavelet(&DaubechiesFamily::Db8.get_wavelet()).unwrap(),
-            f32::make_convolution_1d(BorderMode::Wrap),
+            BorderMode::Wrap,
         );
         let result = handler.multi_dwt(&input, 3).unwrap();
         let inverse = handler.multi_idwt(&result).unwrap();

@@ -44,6 +44,8 @@ use std::arch::x86_64::*;
 pub(crate) struct SseF32(__m128);
 
 impl SimdVec<f32, 4> for SseF32 {
+    const UNROLL_LIFT_FORWARD: bool = true;
+    const UNROLL_LIFT_INVERSE: bool = true;
     type Scalar = ScalarPlain<f32>;
 
     #[inline(always)]
@@ -93,6 +95,8 @@ impl SimdVec<f32, 4> for SseF32 {
 pub(crate) struct SseF64(__m128d);
 
 impl SimdVec<f64, 2> for SseF64 {
+    const UNROLL_LIFT_FORWARD: bool = true;
+    const UNROLL_LIFT_INVERSE: bool = true;
     type Scalar = ScalarPlain<f64>;
 
     #[inline(always)]

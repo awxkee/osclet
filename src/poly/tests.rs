@@ -8,6 +8,87 @@ use crate::{
     BorderMode, DaubechiesFamily, DwtForwardExecutor, DwtInverseExecutor, WaveletFilterProvider,
 };
 
+fn check_reused_scratch<T: Copy + Into<f64>>(
+    exec: &dyn crate::DwtExecutor<T>,
+    family: DaubechiesFamily,
+    mode: BorderMode,
+    cast: fn(f64) -> T,
+    tolerance: f64,
+) {
+    let taps: Vec<f64> = family.get_wavelet().into_owned();
+    let l = taps.len();
+    let mut scratch = Vec::new();
+    // Sweep interior lengths across SIMD block sizes, changing the signal
+    // between calls so that stale padding from either end is observable.
+    for n in (l..l + 34).chain([127, 128, 129]) {
+        let input: Vec<T> = (0..n)
+            .map(|i| cast((((i * i + 47 * i + 17 * n) % 251) as f64 - 125.0) / 128.0))
+            .collect();
+        let sample = |p: isize| -> f64 {
+            // n >= l, so even the outermost tap needs at most one reflection.
+            let n = n as isize;
+            let index = match mode {
+                _ if (0..n).contains(&p) => p,
+                BorderMode::Wrap => p.rem_euclid(n),
+                BorderMode::Clamp => p.clamp(0, n - 1),
+                BorderMode::Zeros => return 0.0,
+                BorderMode::Reflect if p < 0 => -1 - p,
+                BorderMode::Reflect => 2 * n - 1 - p,
+                BorderMode::Reflect101 if p < 0 => -p,
+                BorderMode::Reflect101 => 2 * n - 2 - p,
+            };
+            input[index as usize].into()
+        };
+        let check = |band: &str, i: usize, got: T, want: f64| {
+            let got: f64 = got.into();
+            assert!(
+                (got - want).abs() <= tolerance * (1.0 + want.abs()),
+                "{family:?} {mode} n={n} {band}[{i}] got {got}, expected {want}"
+            );
+        };
+        let half = (n + l - 1) / 2;
+        let mut a = vec![cast(f64::NAN); half];
+        let mut d = a.clone();
+        let required = exec.required_scratch_size(n);
+        if matches!(family, DaubechiesFamily::Db1 | DaubechiesFamily::Db2) {
+            assert_eq!(required, 0);
+        }
+        scratch.resize(required, cast(f64::NAN));
+        exec.execute_forward_with_scratch(&input, &mut a, &mut d, &mut scratch)
+            .unwrap();
+        for i in 0..half {
+            let (mut low, mut high) = (0.0, 0.0);
+            for (j, &c) in taps.iter().enumerate() {
+                let x = sample((2 * i + j) as isize - (l - 2) as isize);
+                low += x * c;
+                high += x * taps[l - 1 - j] * if j % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            check("low", i, a[i], low);
+            check("high", i, d[i], high);
+        }
+        // An odd input reconstructs one additional border sample.
+        let mut out = vec![cast(f64::NAN); n + n % 2];
+        exec.execute_inverse(&a, &d, &mut out).unwrap();
+        for (i, &v) in out.iter().enumerate() {
+            check("inverse", i, v, sample(i as isize));
+        }
+    }
+}
+
+#[test]
+fn polyphase_borders_and_tails_with_reused_scratch() {
+    use BorderMode::*;
+    use DaubechiesFamily::*;
+    for mode in [Wrap, Clamp, Zeros, Reflect, Reflect101] {
+        for family in [Db1, Db2, Db4, Db7, Db10, Db17] {
+            let single = crate::Osclet::make_daubechies_f32(family, mode);
+            let double = crate::Osclet::make_daubechies_f64(family, mode);
+            check_reused_scratch(single.as_ref(), family, mode, |v| v as f32, 3e-6);
+            check_reused_scratch(double.as_ref(), family, mode, |v| v, 1e-12);
+        }
+    }
+}
+
 // ---- from wavelet2taps.rs ----
 #[test]
 fn wavelet2taps_test_db1_odd() {

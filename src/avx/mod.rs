@@ -35,4 +35,7 @@ mod util;
 pub(crate) use cdf53i::AvxCdf53Integer;
 pub(crate) use convolve1d_f32::AvxConvolution1dF32;
 pub(crate) use convolve1d_f64::AvxConvolution1dF64;
-pub(crate) use poly::{avx_lift_f32, avx_lift_f64, avx_poly_kernels_f32, avx_poly_kernels_f64};
+pub(crate) use poly::{
+    avx_dilated_f32, avx_dilated_f64, avx_lift_f32, avx_lift_f64, avx_poly_kernels_f32,
+    avx_poly_kernels_f64,
+};

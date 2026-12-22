@@ -55,6 +55,41 @@ pub fn idwt_length(approx_length: usize, filter_length: usize) -> usize {
     2 * approx_length - (filter_length - 2)
 }
 
+/// Deepest MODWT or SWT level whose dilated filter still fits in the signal.
+///
+/// Deeper levels can be computed, but every coefficient is then affected by
+/// the borders. Returns zero if even the first level does not fit.
+///
+/// # Parameters
+/// - `len`: Length of the input signal.
+/// - `filter_length`: Length of the wavelet filter before dilation.
+#[inline]
+pub fn modwt_max_level(len: usize, filter_length: usize) -> usize {
+    if filter_length < 2 || len < filter_length {
+        return 0;
+    }
+    // Largest j with (2^j - 1) * (filter_length - 1) + 1 <= len.
+    ((len - 1) / (filter_length - 1) + 1).ilog2() as usize
+}
+
+/// Number of samples at each end of an [`Mra`](crate::Mra) component of the
+/// given level that depend on how the signal is continued past its borders.
+///
+/// The smooth has the range of the deepest level. The result can exceed the
+/// signal length, in which case every sample is affected.
+///
+/// # Parameters
+/// - `level`: Level of the component, starting at one.
+/// - `filter_length`: Length of the wavelet filter before dilation.
+#[inline]
+pub fn modwt_border_length(level: usize, filter_length: usize) -> usize {
+    let dilation = u32::try_from(level.max(1))
+        .ok()
+        .and_then(|level| 1usize.checked_shl(level))
+        .map_or(usize::MAX, |v| v - 1);
+    dilation.saturating_mul(filter_length.saturating_sub(1))
+}
+
 pub(crate) fn low_pass_to_high<T: WaveletSample>(pass: &[T]) -> Vec<T>
 where
     f64: AsPrimitive<T>,
@@ -75,9 +110,7 @@ where
 pub(crate) struct Wavelet<T> {
     pub(crate) dec_lo: Vec<T>,
     pub(crate) dec_hi: Vec<T>,
-    #[allow(unused)]
     pub(crate) rec_lo: Vec<T>,
-    #[allow(unused)]
     pub(crate) rec_hi: Vec<T>,
 }
 

@@ -49,9 +49,9 @@
 //! so the inverse has no boundary handling at all and fully overwrites the
 //! destination.
 //!
-//! A single generic kernel therefore drives every tap count on every ISA,
-//! only the vector type differs.
-use crate::border_mode::{BorderMode, border_index};
+//! Split-phase analysis and synthesis share a vector kernel. A backend
+//! can specialize analysis directly on interleaved input.
+use crate::border_mode::BorderMode;
 use crate::err::{OscletError, try_vec};
 use crate::simd::{PortableScalar, PortableX4, SimdVec, array};
 use crate::util::{dwt_length, idwt_length, low_pass_to_high};
@@ -287,14 +287,30 @@ impl<S: Copy, V: SimdVec<S, N>, const N: usize> Filter<S, V, N> for DynFilter<'_
         let mut uq: [V; U] = array!(U, |b| first[b].1.mul(V::splat(*c1)));
         let mut vp: [V; U] = array!(U, |b| first[b].0.mul(V::splat(*c2)));
         let mut vq: [V; U] = array!(U, |b| first[b].1.mul(V::splat(*c3)));
-        for (s, &[c0, c1, c2, c3]) in rest.iter().enumerate() {
-            let [c0, c1, c2, c3] = [V::splat(c0), V::splat(c1), V::splat(c2), V::splat(c3)];
-            for b in 0..U {
-                let (p, q) = w.load::<V, N>(b * N + s + 1);
-                up[b] = up[b].mla(p, c0);
-                uq[b] = uq[b].mla(q, c1);
-                vp[b] = vp[b].mla(p, c2);
-                vq[b] = vq[b].mla(q, c3);
+        if U == 4 {
+            // NEON can load all coefficients of a tap in one or two
+            // registers and check one window for all four blocks.
+            for (s, tap) in rest.iter().enumerate() {
+                let c = V::prep_coeffs(tap);
+                let row = w.window(s + 1, U * N);
+                for b in 0..U {
+                    let (p, q) = row.load::<V, N>(b * N);
+                    up[b] = up[b].mla_k(p, &c, 0);
+                    uq[b] = uq[b].mla_k(q, &c, 1);
+                    vp[b] = vp[b].mla_k(p, &c, 2);
+                    vq[b] = vq[b].mla_k(q, &c, 3);
+                }
+            }
+        } else {
+            for (s, &[c0, c1, c2, c3]) in rest.iter().enumerate() {
+                let [c0, c1, c2, c3] = [V::splat(c0), V::splat(c1), V::splat(c2), V::splat(c3)];
+                for b in 0..U {
+                    let (p, q) = w.load::<V, N>(b * N + s + 1);
+                    up[b] = up[b].mla(p, c0);
+                    uq[b] = uq[b].mla(q, c1);
+                    vp[b] = vp[b].mla(p, c2);
+                    vq[b] = vq[b].mla(q, c3);
+                }
             }
         }
         array!(U, |b| (up[b].add(uq[b]), vp[b].add(vq[b])))
@@ -331,8 +347,11 @@ where
 ///
 /// The phases must hold `outputs + H - 1` samples.
 #[inline(always)]
-fn poly_rows<S, V, const N: usize, const H: usize, P, O>(src: P, taps: &[Tap<S>; H], out: O)
-where
+pub(crate) fn poly_rows<S, V, const N: usize, const H: usize, P, O>(
+    src: P,
+    taps: &[Tap<S>; H],
+    out: O,
+) where
     S: Copy,
     V: SimdVec<S, N>,
     P: Phases<S>,
@@ -342,7 +361,7 @@ where
     // border calls often have fewer outputs than one vector
     if N > 1 && out.remaining() >= N {
         let filter = FixedFilter::<V, H>::new::<S, N>(taps);
-        if V::UNROLL >= 4 {
+        if V::UNROLL >= 4 || (V::UNROLL_FOUR_TAP_AND_DYNAMIC && H == 2) {
             (src, out) = run::<S, V, N, 4, _, _, _>(&filter, src, out);
         }
         (src, out) = run::<S, V, N, 2, _, _, _>(&filter, src, out);
@@ -364,6 +383,9 @@ where
     let filter = DynFilter(taps);
     let (mut src, mut out) = (src, out);
     if N > 1 && out.remaining() >= N {
+        if V::UNROLL_FOUR_TAP_AND_DYNAMIC {
+            (src, out) = run::<S, V, N, 4, _, _, _>(&filter, src, out);
+        }
         (src, out) = run::<S, V, N, 2, _, _, _>(&filter, src, out);
         (src, out) = run::<S, V, N, 1, _, _, _>(&filter, src, out);
     }
@@ -401,26 +423,42 @@ pub(crate) fn poly_rows_any<S, V, const N: usize, VD, const ND: usize, P, O>(
         5 => fixed!(5),
         6 => fixed!(6),
         8 => fixed!(8),
+        10 if V::FIXED_TWENTY_TAPS => fixed!(10),
         _ => poly_rows_dyn::<S, VD, ND, P, O>(src, taps, out),
     }
 }
 
-/// Fills `even`/`odd` with the phases of the border-extended signal starting
-/// at phase index `k0`: `even[j] = x̃[2(k0 + j) - 2(h - 1)]`, `odd[j]` the next sample.
-pub(crate) fn fill_border_phases<S: Copy + Default>(
+/// Each border window has equally many original and extended samples.
+/// The left half-width is L - 2, the right one is L - 2 + (n % 2).
+/// Since n >= L, even Reflect101 can skip the endpoint without wrapping.
+fn fill_border_window<S: Copy + Default>(
     input: &[S],
-    even: &mut [S],
-    odd: &mut [S],
-    k0: usize,
-    h: usize,
-    border_mode: BorderMode,
+    window: &mut [S],
+    left: bool,
+    mode: BorderMode,
 ) {
-    let n = input.len() as isize;
-    let fetch = |p: isize| border_index(border_mode, p, n).map_or(S::default(), |i| input[i]);
-    for (j, (e, o)) in even.iter_mut().zip(odd.iter_mut()).enumerate() {
-        let p = 2 * ((k0 + j) as isize - (h as isize - 1));
-        *e = fetch(p);
-        *o = fetch(p + 1);
+    let n = input.len();
+    let k = window.len() / 2;
+    let (first, second) = window.split_at_mut(k);
+    let (outside, edge) = if left {
+        second.copy_from_slice(&input[..k]);
+        (first, input[0])
+    } else {
+        first.copy_from_slice(&input[n - k..]);
+        (second, input[n - 1])
+    };
+    match mode {
+        BorderMode::Clamp => outside.fill(edge),
+        BorderMode::Zeros => outside.fill(S::default()),
+        BorderMode::Wrap if left => outside.copy_from_slice(&input[n - k..]),
+        BorderMode::Wrap => outside.copy_from_slice(&input[..k]),
+        BorderMode::Reflect | BorderMode::Reflect101 => {
+            let skip = usize::from(mode == BorderMode::Reflect101);
+            let start = if left { skip } else { n - k - skip };
+            for (dst, src) in outside.iter_mut().zip(input[start..start + k].iter().rev()) {
+                *dst = *src;
+            }
+        }
     }
 }
 
@@ -673,6 +711,108 @@ impl<T> PolyDwt<T> {
         self.filter_length / 2
     }
 }
+
+impl<T: WaveletSample> PolyDwt<T> {
+    /// On AArch64 the portable and NEON split-phase kernels both use
+    /// sequential FMAs for short borders. Keep that order even when the
+    /// interleaved f64 kernel sums the two phases separately.
+    #[cfg(target_arch = "aarch64")]
+    fn short_borders(&self, input: &[T], approx: &mut [T], details: &mut [T]) {
+        use crate::mla::fmla;
+        let n = input.len();
+        let last = n / 2;
+        let taps = self.forward.as_slice();
+        if let [tap] = taps {
+            // Only an unpaired final sample needs extending.
+            let x = input[n - 1];
+            let y = match self.border_mode {
+                BorderMode::Wrap => input[0],
+                BorderMode::Reflect101 => input[n - 2],
+                BorderMode::Clamp | BorderMode::Reflect => x,
+                BorderMode::Zeros => T::default(),
+            };
+            approx[last] = fmla(y, tap[1], x * tap[0]);
+            details[last] = fmla(y, tap[3], x * tap[2]);
+            return;
+        }
+
+        // A four-tap filter needs samples at -2, -1 and n through n + 2.
+        let [l2, l1, r0, r1, r2] = match self.border_mode {
+            BorderMode::Wrap => [input[n - 2], input[n - 1], input[0], input[1], input[2]],
+            BorderMode::Reflect => [input[1], input[0], input[n - 1], input[n - 2], input[n - 3]],
+            BorderMode::Reflect101 => {
+                [input[2], input[1], input[n - 2], input[n - 3], input[n - 4]]
+            }
+            BorderMode::Clamp => [input[0], input[0], input[n - 1], input[n - 1], input[n - 1]],
+            BorderMode::Zeros => [T::default(); 5],
+        };
+        let pair = |a: T, b: T, c: T, d: T| {
+            let band = |j: usize| {
+                let sum = fmla(b, taps[0][j + 1], a * taps[0][j]);
+                let sum = fmla(c, taps[1][j], sum);
+                fmla(d, taps[1][j + 1], sum)
+            };
+            (band(0), band(2))
+        };
+        (approx[0], details[0]) = pair(l2, l1, input[0], input[1]);
+        if !n.is_multiple_of(2) {
+            (approx[last], details[last]) = pair(input[n - 3], input[n - 2], input[n - 1], r0);
+            (approx[last + 1], details[last + 1]) = pair(input[n - 1], r0, r1, r2);
+        } else if self.border_mode == BorderMode::Wrap {
+            (approx[last], details[last]) = (approx[0], details[0]);
+        } else {
+            (approx[last], details[last]) = pair(input[n - 2], input[n - 1], r0, r1);
+        }
+    }
+
+    fn analyze_borders(&self, input: &[T], approx: &mut [T], details: &mut [T], scratch: &mut [T]) {
+        let h = self.taps();
+        #[cfg(target_arch = "aarch64")]
+        if h <= 2 {
+            return self.short_borders(input, approx, details);
+        }
+
+        let taps = self.forward.as_slice();
+        let lo = h - 1;
+        let hi = input.len() / 2;
+        let mut local;
+        let border = if h <= 2 {
+            local = [T::default(); 6];
+            &mut local[..]
+        } else {
+            scratch
+        };
+
+        if self.border_mode == BorderMode::Wrap && input.len().is_multiple_of(2) {
+            // The two edges differ by exactly one period. Split the suffix
+            // and prefix straight into phases and filter only the left edge.
+            let suffix = &input[input.len() - 2 * lo..];
+            let (even, odd) = border[..4 * lo].split_at_mut(2 * lo);
+            for i in 0..lo {
+                even[i] = suffix[2 * i];
+                odd[i] = suffix[2 * i + 1];
+                even[lo + i] = input[2 * i];
+                odd[lo + i] = input[2 * i + 1];
+            }
+            self.kernels
+                .analyze(even, odd, taps, &mut approx[..lo], &mut details[..lo]);
+            approx.copy_within(..lo, hi);
+            details.copy_within(..lo, hi);
+            return;
+        }
+
+        let mut edge = |left, a: &mut [T], d: &mut [T]| {
+            let window = &mut border[..2 * (a.len() + lo)];
+            fill_border_window(input, window, left, self.border_mode);
+            self.kernels.analyze_interleaved(window, taps, a, d);
+        };
+        if lo > 0 {
+            edge(true, &mut approx[..lo], &mut details[..lo]);
+        }
+        edge(false, &mut approx[hi..], &mut details[hi..]);
+    }
+}
+
 impl<T: WaveletSample> DwtForwardExecutor<T> for PolyDwt<T>
 where
     f64: AsPrimitive<T>,
@@ -684,7 +824,9 @@ where
         details: &mut [T],
     ) -> Result<(), OscletError> {
         let required = self.required_scratch_size(input.len());
-        if required <= 64 {
+        if required == 0 {
+            self.execute_forward_with_scratch(input, approx, details, &mut [])
+        } else if required <= 64 {
             let mut scratch = [T::default(); 64];
             self.execute_forward_with_scratch(input, approx, details, &mut scratch)
         } else {
@@ -715,39 +857,31 @@ where
         if scratch.len() < required_size {
             return Err(OscletError::ScratchSize(required_size, scratch.len()));
         }
-        let h = self.taps();
-        let taps = self.forward.as_slice();
-        // Outputs `lo..hi` only touch in-bounds samples and are filtered
-        // straight from the input; the few outputs on either side go through
-        // a tiny border-extended phase buffer.
-        // Since n >= L: lo = h - 1 <= hi = n / 2 <= half.
-        let (lo, hi) = (h - 1, input.len() / 2);
-        debug_assert!(lo <= hi && hi <= half);
-        let (approx_left, approx_rest) = approx.split_at_mut(lo);
-        let (approx_mid, approx_right) = approx_rest.split_at_mut(hi - lo);
-        let (details_left, details_rest) = details.split_at_mut(lo);
-        let (details_mid, details_right) = details_rest.split_at_mut(hi - lo);
-        let border = &mut scratch[..required_size];
-
-        let mut border_rows = |k0: usize, approx: &mut [T], details: &mut [T]| {
-            if approx.is_empty() {
-                return;
-            }
-            let k = approx.len() + h - 1;
-            let (even, odd) = border[..2 * k].split_at_mut(k);
-            fill_border_phases(input, even, odd, k0, h, self.border_mode);
-            self.kernels.analyze(even, odd, taps, approx, details);
-        };
-        border_rows(0, approx_left, details_left);
-        border_rows(hi, approx_right, details_right);
-        // the first interior output reads its phases from x[0]
-        self.kernels
-            .analyze_interleaved(input, taps, approx_mid, details_mid);
+        // An even row with two taps is entirely made up of disjoint pairs.
+        if l == 2 && input.len().is_multiple_of(2) {
+            self.kernels
+                .analyze_interleaved(input, &self.forward, approx, details);
+            return Ok(());
+        }
+        // Only the first h - 1 and last h - 1 + (n % 2) outputs
+        // need extension. The interior starts at the first input pair.
+        self.analyze_borders(input, approx, details, scratch);
+        let (lo, hi) = (self.taps() - 1, input.len() / 2);
+        self.kernels.analyze_interleaved(
+            input,
+            &self.forward,
+            &mut approx[lo..hi],
+            &mut details[lo..hi],
+        );
         Ok(())
     }
 
     fn required_scratch_size(&self, _: usize) -> usize {
-        // border phases: at most 2h - 1 items per phase on either side
+        // Up to four taps need at most six border samples, held locally.
+        if self.filter_length <= 4 {
+            return 0;
+        }
+        // The larger border window has at most 2h - 1 pairs.
         2 * (2 * self.taps() - 1)
     }
 

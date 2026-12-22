@@ -26,182 +26,435 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-//! Vectorized building blocks for lifting-scheme wavelets (CDF 5/3, CDF 9/7).
+//! Streaming lifting kernels for floating-point CDF 5/3 and 9/7.
 //!
-//! Every primitive is written once over whole `N` lane chunks and returns
-//! how many items it handled; the kernel wrappers finish the remainder with
-//! the one lane flavor of the same vector type.
+//! Each lifting step needs the previous sample of one phase. Stagger the
+//! phases by one sample per step so every neighbor is already available.
+//! This lets both directions read each input and write each output once,
+//! carrying just one vector per step across blocks.
+
+use crate::WaveletSample;
 use crate::mla::fmla;
-use crate::simd::{PortableScalar, SimdVec};
-use crate::{OscletError, WaveletSample};
+use crate::simd::{PortableX4, SimdVec, array};
 use num_traits::AsPrimitive;
 
-/// `even[i] = src[2i]`, `odd[i] = src[2i + 1]`.
+#[cfg(test)]
+mod tests;
+
+const ALPHA: f64 = -1.5861343420693648;
+const BETA: f64 = -0.0529801185718856;
+const GAMMA: f64 = 0.8829110755411875;
+const DELTA: f64 = 0.4435068520511142;
+const K: f64 = 1.1496043988602418;
+const INV_K: f64 = 0.86986445162478079;
+
+/// Runs all steps on `U` consecutive blocks. Each step produces a new phase
+/// and delays the other phase by one lane. Forward starts with (odd, next
+/// even), inverse with (approx, detail).
+///
+/// A step finishes for every block before the next one starts, so the chain
+/// of dependent steps does not stall on arithmetic latency.
+///
+/// Also returns the input of the last step's delay.
 #[inline(always)]
-pub(crate) fn split<S: Copy, V: SimdVec<S, N>, const N: usize>(
+fn cascade<S: WaveletSample, V: SimdVec<S, N>, const N: usize, const L: usize, const U: usize>(
+    mut y: [V; U],
+    mut x: [V; U],
+    carry: &mut [V; L],
+    coeff: &[S; L],
+) -> ([V; U], [V; U], [V; U]) {
+    let mut undelayed = x;
+    for (carry, &c) in carry.iter_mut().zip(coeff) {
+        undelayed = x;
+        let c = V::splat(c);
+        for (y, x) in y.iter_mut().zip(&mut x) {
+            let prev = x.delay(*carry);
+            *carry = *x;
+            (*y, *x) = (prev, y.mla(prev.add(*x), c));
+        }
+    }
+    (y, x, undelayed)
+}
+
+#[inline(always)]
+fn forward_blocks<
+    S: WaveletSample,
+    V: SimdVec<S, N>,
+    const N: usize,
+    const L: usize,
+    const U: usize,
+>(
+    input: &[S],
+    approx: &mut [S],
+    details: &mut [S],
+    state: &mut [S; L],
+    coeff: [S; L],
+    scale: Option<(S, S)>,
+) {
+    let (vectors, _) = input.as_chunks::<N>();
+    let (pairs, _) = vectors.as_chunks::<2>();
+    let a = approx.as_chunks_mut::<N>().0;
+    let d = details.as_chunks_mut::<N>().0;
+    let mut carry = array!(L, |i| V::splat(state[i]));
+    let (inputs, _) = pairs.as_chunks::<U>();
+    let (low, _) = a.as_chunks_mut::<U>();
+    let (high, _) = d.as_chunks_mut::<U>();
+    for ((src, a), d) in inputs.iter().zip(low).zip(high) {
+        let phases = array!(U, |j| V::load_deinterleave(&src[j]));
+        let (odd, even) = (array!(U, |j| phases[j].0), array!(U, |j| phases[j].1));
+        // The final update uses both the previous and current detail.
+        // Output the current one, before the one-lane delay.
+        let (_, lo, hi) = cascade(odd, even, &mut carry, &coeff);
+        for j in 0..U {
+            let (mut lo, mut hi) = (lo[j], hi[j]);
+            if let Some((k, ik)) = scale {
+                lo = lo.mul(V::splat(k));
+                hi = hi.mul(V::splat(ik));
+            }
+            lo.store(&mut a[j]);
+            hi.store(&mut d[j]);
+        }
+    }
+    *state = array!(L, |i| carry[i].last());
+}
+
+#[inline(always)]
+fn inverse_blocks<
+    S: WaveletSample,
+    V: SimdVec<S, N>,
+    const N: usize,
+    const L: usize,
+    const U: usize,
+>(
+    approx: &[S],
+    details: &[S],
+    output: &mut [S],
+    state: &mut [S; L],
+    coeff: [S; L],
+    scale: Option<(S, S)>,
+) {
+    let (vectors, _) = output.as_chunks_mut::<N>();
+    let (dst, _) = vectors.as_chunks_mut::<2>();
+    let a = approx.as_chunks::<N>().0;
+    let d = details.as_chunks::<N>().0;
+    let mut carry = array!(L, |i| V::splat(state[i]));
+    let (low, _) = a.as_chunks::<U>();
+    let (high, _) = d.as_chunks::<U>();
+    let (outputs, _) = dst.as_chunks_mut::<U>();
+    for ((a, d), dst) in low.iter().zip(high).zip(outputs) {
+        let (mut lo, mut hi) = (array!(U, |j| V::load(&a[j])), array!(U, |j| V::load(&d[j])));
+        if let Some((k, ik)) = scale {
+            lo = array!(U, |j| lo[j].mul(V::splat(ik)));
+            hi = array!(U, |j| hi[j].mul(V::splat(k)));
+        }
+        let (even, odd, _) = cascade(lo, hi, &mut carry, &coeff);
+        for j in 0..U {
+            V::store_interleave(even[j], odd[j], &mut dst[j]);
+        }
+    }
+    *state = array!(L, |i| carry[i].last());
+}
+
+#[inline(always)]
+fn forward_interior<S: WaveletSample, V: SimdVec<S, N>, const N: usize, const L: usize>(
+    input: &[S],
+    approx: &mut [S],
+    details: &mut [S],
+    mut state: [S; L],
+    coeff: [S; L],
+    scale: Option<(S, S)>,
+) -> [S; L] {
+    let count = input.len() / 2;
+    let (a, d) = (&mut approx[..count], &mut details[..count]);
+    let bulk = if V::UNROLL_LIFT_FORWARD {
+        forward_blocks::<S, V, N, L, 4>(input, a, d, &mut state, coeff, scale);
+        count / (4 * N) * (4 * N)
+    } else {
+        0
+    };
+    forward_blocks::<S, V, N, L, 1>(
+        &input[2 * bulk..],
+        &mut a[bulk..],
+        &mut d[bulk..],
+        &mut state,
+        coeff,
+        scale,
+    );
+    let done = count / N * N;
+    forward_blocks::<S, V::Scalar, 1, L, 1>(
+        &input[2 * done..],
+        &mut a[done..],
+        &mut d[done..],
+        &mut state,
+        coeff,
+        scale,
+    );
+    state
+}
+
+#[inline(always)]
+fn inverse_interior<S: WaveletSample, V: SimdVec<S, N>, const N: usize, const L: usize>(
+    approx: &[S],
+    details: &[S],
+    output: &mut [S],
+    mut state: [S; L],
+    coeff: [S; L],
+    scale: Option<(S, S)>,
+) -> [S; L] {
+    let count = details.len();
+    let a = &approx[..count];
+    let dst = &mut output[..2 * count];
+    let bulk = if V::UNROLL_LIFT_INVERSE {
+        inverse_blocks::<S, V, N, L, 4>(a, details, dst, &mut state, coeff, scale);
+        count / (4 * N) * (4 * N)
+    } else {
+        0
+    };
+    inverse_blocks::<S, V, N, L, 1>(
+        &a[bulk..],
+        &details[bulk..],
+        &mut dst[2 * bulk..],
+        &mut state,
+        coeff,
+        scale,
+    );
+    let done = count / N * N;
+    inverse_blocks::<S, V::Scalar, 1, L, 1>(
+        &a[done..],
+        &details[done..],
+        &mut dst[2 * done..],
+        &mut state,
+        coeff,
+        scale,
+    );
+    state
+}
+
+// Interior samples follow the selected backend's multiply-add rounding.
+// Mirrored endpoints retain the original target's scalar rounding, which
+// can differ from the runtime-selected backend on x86.
+#[inline(always)]
+fn lift<S: WaveletSample, One: SimdVec<S, 1>>(y: S, l: S, r: S, c: S) -> S {
+    One::splat(y).mla(One::splat(l + r), One::splat(c)).last()
+}
+
+#[inline(always)]
+fn mirror<S: WaveletSample>(y: S, x: S, c: S) -> S {
+    fmla(x + x, c, y)
+}
+
+#[inline(always)]
+pub(crate) fn forward97<S: WaveletSample, V: SimdVec<S, N>, const N: usize>(
     src: &[S],
-    even: &mut [S],
-    odd: &mut [S],
-) -> usize {
-    let (even, _) = even.as_chunks_mut::<N>();
-    let (odd, _) = odd.as_chunks_mut::<N>();
-    let (src, _) = src.as_chunks::<N>();
-    let (src, _) = src.as_chunks::<2>();
-    let mut done = 0;
-    for ((pair, even), odd) in src.iter().zip(even).zip(odd) {
-        let (e, o) = V::load_deinterleave(pair);
-        e.store(even);
-        o.store(odd);
-        done += N;
+    a: &mut [S],
+    d: &mut [S],
+) where
+    f64: AsPrimitive<S>,
+{
+    let (alpha, beta, gamma, delta) = (ALPHA.as_(), BETA.as_(), GAMMA.as_(), DELTA.as_());
+    let (k, ik): (S, S) = (K.as_(), INV_K.as_());
+    let step = lift::<S, V::Scalar>;
+
+    // p, u and q are the results after the alpha, beta and gamma steps.
+    let p0 = step(src[1], src[0], src[2], alpha);
+    let u0 = mirror(src[0], p0, beta);
+    let (e2, rest, p1) = match src[4..].split_first() {
+        Some((&e2, rest)) => (e2, rest, step(src[3], src[2], e2, alpha)),
+        // At the minimum length the second predict already hits the right edge.
+        None => (src[2], &src[4..], mirror(src[3], src[2], alpha)),
+    };
+    let u1 = step(src[2], p0, p1, beta);
+    let q0 = step(p0, u0, u1, gamma);
+    a[0] = mirror(u0, q0, delta) * k;
+    d[0] = q0 * ik;
+
+    // Odd / next-even pairs starting at (x[5], x[6]) produce (a[1], d[1]).
+    let m = d.len();
+    let [e, mut p, mut u, mut q] = forward_interior::<S, V, N, 4>(
+        rest,
+        &mut a[1..],
+        &mut d[1..],
+        [e2, p1, u1, q0],
+        [alpha, beta, gamma, delta],
+        Some((k, ik)),
+    );
+
+    if a.len() == m {
+        // Even length ends with a mirrored predict at both stages.
+        if m > 2 {
+            let pn = mirror(src[2 * m - 1], e, alpha);
+            let un = step(e, p, pn, beta);
+            let qn = step(p, u, un, gamma);
+            a[m - 2] = step(u, q, qn, delta) * k;
+            d[m - 2] = qn * ik;
+            (p, u, q) = (pn, un, qn);
+        }
+        let qn = mirror(p, u, gamma);
+        a[m - 1] = step(u, q, qn, delta) * k;
+        d[m - 1] = qn * ik;
+    } else {
+        // Odd length has one extra even sample, with two mirrored updates.
+        let un = mirror(e, p, beta);
+        let qn = step(p, u, un, gamma);
+        a[m - 1] = step(u, q, qn, delta) * k;
+        d[m - 1] = qn * ik;
+        a[m] = mirror(un, qn, delta) * k;
     }
-    done
 }
 
-/// `dst[2i] = even[i]`, `dst[2i + 1] = odd[i]`.
 #[inline(always)]
-pub(crate) fn merge<S: Copy, V: SimdVec<S, N>, const N: usize>(
-    even: &[S],
-    odd: &[S],
+pub(crate) fn inverse97<S: WaveletSample, V: SimdVec<S, N>, const N: usize>(
+    a: &[S],
+    d: &[S],
     dst: &mut [S],
-) -> usize {
-    let (dst, _) = dst.as_chunks_mut::<N>();
-    let (dst, _) = dst.as_chunks_mut::<2>();
-    let (even, _) = even.as_chunks::<N>();
-    let (odd, _) = odd.as_chunks::<N>();
-    let mut done = 0;
-    for ((dst, even), odd) in dst.iter_mut().zip(even).zip(odd) {
-        V::store_interleave(V::load(even), V::load(odd), dst);
-        done += N;
+) where
+    f64: AsPrimitive<S>,
+{
+    let (alpha, beta, gamma, delta) = (
+        (-ALPHA).as_(),
+        (-BETA).as_(),
+        (-GAMMA).as_(),
+        (-DELTA).as_(),
+    );
+    let (k, ik): (S, S) = (K.as_(), INV_K.as_());
+    let step = lift::<S, V::Scalar>;
+    let (q0, q1) = (d[0] * k, d[1] * k);
+    let u0 = mirror(a[0] * ik, q0, delta);
+    let u1 = step(a[1] * ik, q0, q1, delta);
+    let p0 = step(q0, u0, u1, gamma);
+    let e0 = mirror(u0, p0, beta);
+
+    // Two pairs of lookahead. Each new pair completes one output pair.
+    let [q, u, p, e] = inverse_interior::<S, V, N, 4>(
+        &a[2..],
+        &d[2..],
+        dst,
+        [q1, u1, p0, e0],
+        [delta, gamma, beta, alpha],
+        Some((k, ik)),
+    );
+    let m = d.len();
+    let tail = &mut dst[2 * m - 4..];
+    let (pn, un) = if a.len() == m {
+        (mirror(q, u, gamma), u)
+    } else {
+        let un = mirror(a[m] * ik, q, delta);
+        (step(q, u, un, gamma), un)
+    };
+    let en = step(u, p, pn, beta);
+    tail[0] = e;
+    tail[1] = step(p, e, en, alpha);
+    tail[2] = en;
+    if a.len() == m {
+        tail[3] = mirror(pn, en, alpha);
+    } else {
+        let last = mirror(un, pn, beta);
+        tail[3] = step(pn, en, last, alpha);
+        tail[4] = last;
     }
-    done
 }
 
-/// `dst[i] += c * (src[i] + src[i + 1])`, `src` is longer than `dst`.
 #[inline(always)]
-pub(crate) fn lift<S: Copy, V: SimdVec<S, N>, const N: usize>(
-    dst: &mut [S],
+pub(crate) fn forward53<S: WaveletSample, V: SimdVec<S, N>, const N: usize>(
     src: &[S],
-    c: S,
-) -> usize {
-    let (dst, _) = dst.as_chunks_mut::<N>();
-    let done = dst.len() * N;
-    let (left, _) = src[..done].as_chunks::<N>();
-    let (right, _) = src[1..=done].as_chunks::<N>();
-    let c = V::splat(c);
-    for ((dst, left), right) in dst.iter_mut().zip(left).zip(right) {
-        V::load(dst)
-            .mla(V::load(left).add(V::load(right)), c)
-            .store(dst);
+    a: &mut [S],
+    d: &mut [S],
+) where
+    f64: AsPrimitive<S>,
+{
+    let (alpha, beta) = ((-0.5f64).as_(), 0.25f64.as_());
+    let step = lift::<S, V::Scalar>;
+    let p0 = step(src[1], src[0], src[2], alpha);
+    d[0] = p0;
+    a[0] = mirror(src[0], p0, beta);
+    let m = d.len();
+    let [e, p] = forward_interior::<S, V, N, 2>(
+        &src[3..],
+        &mut a[1..],
+        &mut d[1..],
+        [src[2], p0],
+        [alpha, beta],
+        None,
+    );
+    if a.len() == m {
+        d[m - 1] = mirror(src[2 * m - 1], e, alpha);
+        a[m - 1] = step(e, p, d[m - 1], beta);
+    } else {
+        a[m] = mirror(e, p, beta);
     }
-    done
 }
 
-/// `x[i] *= k`.
 #[inline(always)]
-pub(crate) fn scale<S: Copy, V: SimdVec<S, N>, const N: usize>(x: &mut [S], k: S) -> usize {
-    let (x, _) = x.as_chunks_mut::<N>();
-    let k = V::splat(k);
-    for x in x.iter_mut() {
-        V::load(x).mul(k).store(x);
-    }
-    x.len() * N
-}
-
-/// Fused final inverse predict and interleave:
-/// `dst[2i] = even[i]`, `dst[2i + 1] = odd[i] + c * (even[i] + even[i + 1])`,
-/// `even` is longer than `odd`.
-#[inline(always)]
-pub(crate) fn predict_merge<S: Copy, V: SimdVec<S, N>, const N: usize>(
+pub(crate) fn inverse53<S: WaveletSample, V: SimdVec<S, N>, const N: usize>(
+    a: &[S],
+    d: &[S],
     dst: &mut [S],
-    even: &[S],
-    odd: &[S],
-    c: S,
-) -> usize {
-    let (odd, _) = odd.as_chunks::<N>();
-    let done = odd.len() * N;
-    let (left, _) = even[..done].as_chunks::<N>();
-    let (right, _) = even[1..=done].as_chunks::<N>();
-    let (dst, _) = dst[..2 * done].as_chunks_mut::<N>();
-    let (dst, _) = dst.as_chunks_mut::<2>();
-    let c = V::splat(c);
-    for (((dst, odd), left), right) in dst.iter_mut().zip(odd).zip(left).zip(right) {
-        let e = V::load(left);
-        let o = V::load(odd).mla(e.add(V::load(right)), c);
-        V::store_interleave(e, o, dst);
+) where
+    f64: AsPrimitive<S>,
+{
+    let (alpha, beta) = (0.5f64.as_(), (-0.25f64).as_());
+    let e0 = mirror(a[0], d[0], beta);
+    let [p, e] =
+        inverse_interior::<S, V, N, 2>(&a[1..], &d[1..], dst, [d[0], e0], [beta, alpha], None);
+    let m = d.len();
+    dst[2 * m - 2] = e;
+    if a.len() == m {
+        dst[2 * m - 1] = mirror(p, e, alpha);
+    } else {
+        let last = mirror(a[m], p, beta);
+        dst[2 * m - 1] = lift::<S, V::Scalar>(p, e, last, alpha);
+        dst[2 * m] = last;
     }
-    done
 }
 
-type SplitFn<T> = unsafe fn(&[T], &mut [T], &mut [T]);
-type MergeFn<T> = unsafe fn(&[T], &[T], &mut [T]);
-type LiftFn<T> = unsafe fn(&mut [T], &[T], T);
-type ScaleFn<T> = unsafe fn(&mut [T], T);
-type PredictMergeFn<T> = unsafe fn(&mut [T], &[T], &[T], T);
+type ForwardFn<T> = unsafe fn(&[T], &mut [T], &mut [T]);
+type InverseFn<T> = unsafe fn(&[T], &[T], &mut [T]);
 
-/// ISA specific lifting primitives; see [`crate::poly::PolyKernels`] for the
-/// safety contract of the table.
 pub(crate) struct LiftKernels<T> {
-    split: SplitFn<T>,
-    merge: MergeFn<T>,
-    lift: LiftFn<T>,
-    scale: ScaleFn<T>,
-    predict_merge: PredictMergeFn<T>,
+    forward53: ForwardFn<T>,
+    inverse53: InverseFn<T>,
+    forward97: ForwardFn<T>,
+    inverse97: InverseFn<T>,
 }
 
 impl<T> LiftKernels<T> {
     /// # Safety
     /// The CPU must support every target feature the kernels are compiled with.
-    pub(crate) fn new(
-        split: SplitFn<T>,
-        merge: MergeFn<T>,
-        lift: LiftFn<T>,
-        scale: ScaleFn<T>,
-        predict_merge: PredictMergeFn<T>,
+    pub(crate) unsafe fn new(
+        forward53: ForwardFn<T>,
+        inverse53: InverseFn<T>,
+        forward97: ForwardFn<T>,
+        inverse97: InverseFn<T>,
     ) -> Self {
         Self {
-            split,
-            merge,
-            lift,
-            scale,
-            predict_merge,
+            forward53,
+            inverse53,
+            forward97,
+            inverse97,
         }
     }
 
-    /// `even[i] = src[2i]`, `odd[i] = src[2i + 1]` for `i < even.len()`.
-    fn split(&self, src: &[T], even: &mut [T], odd: &mut [T]) {
+    pub(crate) fn forward53(&self, src: &[T], a: &mut [T], d: &mut [T]) {
         // SAFETY: the table was built for features this CPU supports.
-        unsafe { (self.split)(src, even, odd) }
+        unsafe { (self.forward53)(src, a, d) }
     }
 
-    /// `dst[2i] = even[i]`, `dst[2i + 1] = odd[i]` for `i < even.len()`.
-    fn merge(&self, even: &[T], odd: &[T], dst: &mut [T]) {
+    pub(crate) fn inverse53(&self, a: &[T], d: &[T], dst: &mut [T]) {
         // SAFETY: the table was built for features this CPU supports.
-        unsafe { (self.merge)(even, odd, dst) }
+        unsafe { (self.inverse53)(a, d, dst) }
     }
 
-    /// `dst[i] += c * (src[i] + src[i + 1])` for `i < dst.len()`.
-    fn lift(&self, dst: &mut [T], src: &[T], c: T) {
+    pub(crate) fn forward97(&self, src: &[T], a: &mut [T], d: &mut [T]) {
         // SAFETY: the table was built for features this CPU supports.
-        unsafe { (self.lift)(dst, src, c) }
+        unsafe { (self.forward97)(src, a, d) }
     }
 
-    /// `x[i] *= k`
-    fn scale(&self, x: &mut [T], k: T) {
+    pub(crate) fn inverse97(&self, a: &[T], d: &[T], dst: &mut [T]) {
         // SAFETY: the table was built for features this CPU supports.
-        unsafe { (self.scale)(x, k) }
-    }
-
-    /// `dst[2i] = even[i]`, `dst[2i + 1] = odd[i] + c * (even[i] + even[i + 1])`
-    /// for `i < odd.len()`.
-    fn predict_merge(&self, dst: &mut [T], even: &[T], odd: &[T], c: T) {
-        // SAFETY: the table was built for features this CPU supports.
-        unsafe { (self.predict_merge)(dst, even, odd, c) }
+        unsafe { (self.inverse97)(a, d, dst) }
     }
 }
 
-/// Generates a [`LiftKernels`] constructor for a vector type, see
-/// [`crate::poly::define_poly_kernels`] for the `unsafe` / features form.
-#[allow(unused)]
 macro_rules! define_lift_kernels {
     (unsafe $name: ident, $s: ty, $v: ty => $n: literal, [$($feature: literal),+]) => {
         crate::lifting::define_lift_kernels!(@impl [unsafe] $name, $s, $v => $n, [$($feature),+]);
@@ -211,50 +464,29 @@ macro_rules! define_lift_kernels {
     };
     (@impl [$($unsafe: tt)?] $name: ident, $s: ty, $v: ty => $n: literal, [$($feature: literal),*]) => {
         /// # Safety
-        /// When `unsafe`, the CPU must support the kernels' target features.
+        /// When unsafe, the CPU must support the kernels' target features.
         pub(crate) $($unsafe)? fn $name() -> crate::lifting::LiftKernels<$s> {
             use crate::lifting as l;
-            use crate::simd::SimdVec;
-            type One = <$v as SimdVec<$s, $n>>::Scalar;
 
             $(#[target_feature(enable = $feature)])*
-            fn split(src: &[$s], even: &mut [$s], odd: &mut [$s]) {
-                assert!(even.len() == odd.len() && src.len() >= 2 * even.len());
-                let k = l::split::<$s, $v, $n>(src, even, odd);
-                l::split::<$s, One, 1>(&src[2 * k..], &mut even[k..], &mut odd[k..]);
+            fn forward53(src: &[$s], a: &mut [$s], d: &mut [$s]) {
+                l::forward53::<$s, $v, $n>(src, a, d)
             }
-
             $(#[target_feature(enable = $feature)])*
-            fn merge(even: &[$s], odd: &[$s], dst: &mut [$s]) {
-                assert!(even.len() == odd.len() && dst.len() >= 2 * even.len());
-                let k = l::merge::<$s, $v, $n>(even, odd, dst);
-                l::merge::<$s, One, 1>(&even[k..], &odd[k..], &mut dst[2 * k..]);
+            fn inverse53(a: &[$s], d: &[$s], dst: &mut [$s]) {
+                l::inverse53::<$s, $v, $n>(a, d, dst)
             }
-
             $(#[target_feature(enable = $feature)])*
-            fn lift(dst: &mut [$s], src: &[$s], c: $s) {
-                assert!(src.len() > dst.len());
-                let k = l::lift::<$s, $v, $n>(dst, src, c);
-                l::lift::<$s, One, 1>(&mut dst[k..], &src[k..], c);
+            fn forward97(src: &[$s], a: &mut [$s], d: &mut [$s]) {
+                l::forward97::<$s, $v, $n>(src, a, d)
             }
-
             $(#[target_feature(enable = $feature)])*
-            fn scale(x: &mut [$s], k: $s) {
-                let done = l::scale::<$s, $v, $n>(x, k);
-                l::scale::<$s, One, 1>(&mut x[done..], k);
+            fn inverse97(a: &[$s], d: &[$s], dst: &mut [$s]) {
+                l::inverse97::<$s, $v, $n>(a, d, dst)
             }
 
-            $(#[target_feature(enable = $feature)])*
-            fn predict_merge(dst: &mut [$s], even: &[$s], odd: &[$s], c: $s) {
-                assert!(even.len() > odd.len() && dst.len() >= 2 * odd.len());
-                let k = l::predict_merge::<$s, $v, $n>(dst, even, odd, c);
-                l::predict_merge::<$s, One, 1>(&mut dst[2 * k..], &even[k..], &odd[k..], c);
-            }
-
-            // SAFETY: forwarded to the caller of this constructor when the
-            // kernels need target features, trivially true otherwise.
-            #[allow(unused_unsafe)]
-            unsafe { l::LiftKernels::new(split, merge, lift, scale, predict_merge) }
+            // SAFETY: forwarded to the caller when the kernels need target features.
+            unsafe { l::LiftKernels::new(forward53, inverse53, forward97, inverse97) }
         }
     };
 }
@@ -262,8 +494,8 @@ macro_rules! define_lift_kernels {
 #[allow(unused_imports)]
 pub(crate) use define_lift_kernels;
 
-define_lift_kernels!(portable_lift_f32, f32, PortableScalar<f32> => 1);
-define_lift_kernels!(portable_lift_f64, f64, PortableScalar<f64> => 1);
+define_lift_kernels!(portable_lift_f32, f32, PortableX4<f32> => 4);
+define_lift_kernels!(portable_lift_f64, f64, PortableX4<f64> => 4);
 
 pub(crate) trait LiftKernelsProvider: Sized {
     fn lift_kernels() -> LiftKernels<Self>;
@@ -320,125 +552,3 @@ provide_lift_kernels!(
     wasm_lift_f64,
     portable_lift_f64
 );
-
-/// One lifting step over the even/odd phases with whole-sample symmetric
-/// boundary extension.
-#[derive(Copy, Clone)]
-pub(crate) enum LiftStep {
-    /// `odd[i] += c * (even[i] + even[i + 1])`
-    Predict(f64),
-    /// `even[i] += c * (odd[i - 1] + odd[i])`
-    Update(f64),
-}
-
-impl<T: WaveletSample> LiftKernels<T>
-where
-    f64: AsPrimitive<T>,
-{
-    /// Applies a lifting step in place. `even.len()` is `ceil(n / 2)` and
-    /// `odd.len()` is `floor(n / 2)`, `odd` is non-empty.
-    pub(crate) fn step(&self, even: &mut [T], odd: &mut [T], step: LiftStep) {
-        let (alen, dlen) = (even.len(), odd.len());
-        debug_assert!(dlen >= 1 && (alen == dlen || alen == dlen + 1));
-        let two: T = 2f64.as_();
-        match step {
-            LiftStep::Predict(c) => {
-                let c: T = c.as_();
-                // the last odd sample has no right neighbor when n is even
-                let count = dlen.min(alen - 1);
-                self.lift(&mut odd[..count], &even[..=count], c);
-                if count < dlen {
-                    let i = dlen - 1;
-                    odd[i] = fmla(even[i] * two, c, odd[i]);
-                }
-            }
-            LiftStep::Update(c) => {
-                let c: T = c.as_();
-                even[0] = fmla(odd[0] * two, c, even[0]);
-                if dlen > 1 {
-                    self.lift(&mut even[1..dlen], odd, c);
-                }
-                if alen > dlen {
-                    let i = alen - 1;
-                    even[i] = fmla(odd[dlen - 1] * two, c, even[i]);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn forward(
-        &self,
-        input: &[T],
-        approx: &mut [T],
-        details: &mut [T],
-        steps: &[LiftStep],
-        scale: Option<(f64, f64)>,
-    ) {
-        let n = input.len();
-        let (alen, dlen) = (approx.len(), details.len());
-        debug_assert!(alen == n.div_ceil(2) && dlen == n / 2);
-        self.split(input, &mut approx[..dlen], details);
-        if alen > dlen {
-            approx[alen - 1] = input[n - 1];
-        }
-        for &s in steps {
-            self.step(approx, details, s);
-        }
-        if let Some((k, inv_k)) = scale {
-            self.scale(approx, k.as_());
-            self.scale(details, inv_k.as_());
-        }
-    }
-
-    pub(crate) fn inverse(
-        &self,
-        approx: &[T],
-        details: &[T],
-        output: &mut [T],
-        steps: &[LiftStep],
-        scale: Option<(f64, f64)>,
-    ) -> Result<(), OscletError> {
-        let (alen, dlen) = (approx.len(), details.len());
-        let mut scratch: Vec<T> = Vec::new();
-        scratch
-            .try_reserve_exact(alen + dlen)
-            .map_err(|_| OscletError::OutOfMemory(alen + dlen))?;
-        scratch.extend_from_slice(approx);
-        scratch.extend_from_slice(details);
-        let (even, odd) = scratch.split_at_mut(alen);
-        if let Some((k, inv_k)) = scale {
-            self.scale(even, inv_k.as_());
-            self.scale(odd, k.as_());
-        }
-        let inverse = |s: LiftStep| match s {
-            LiftStep::Predict(c) => LiftStep::Predict(-c),
-            LiftStep::Update(c) => LiftStep::Update(-c),
-        };
-        // The final predict step is fused with interleaving into `output`.
-        let (last, rest) = match steps.split_first() {
-            Some((&LiftStep::Predict(c), rest)) => (Some(-c), rest),
-            _ => (None, steps),
-        };
-        for &s in rest.iter().rev() {
-            self.step(even, odd, inverse(s));
-        }
-        match last {
-            Some(c) => {
-                let c: T = c.as_();
-                let count = dlen.min(alen - 1);
-                self.predict_merge(output, &even[..=count], &odd[..count], c);
-                if count < dlen {
-                    // even signal length: mirrored right neighbor
-                    let i = dlen - 1;
-                    output[2 * i] = even[i];
-                    output[2 * i + 1] = fmla(even[i] * 2f64.as_(), c, odd[i]);
-                }
-            }
-            None => self.merge(&even[..dlen], odd, output),
-        }
-        if alen > dlen {
-            output[2 * dlen] = even[alen - 1];
-        }
-        Ok(())
-    }
-}

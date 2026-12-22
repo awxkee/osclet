@@ -28,26 +28,11 @@
  */
 use crate::cdf53f::define_dwt_cdf_float;
 use crate::err::{OscletError, try_vec};
-use crate::lifting::{LiftKernels, LiftKernelsProvider, LiftStep};
+use crate::lifting::{LiftKernels, LiftKernelsProvider};
 use crate::{
     Dwt, DwtExecutor, DwtForwardExecutor, DwtInverseExecutor, DwtSize, IncompleteDwtExecutor,
     MultiDwt, WaveletSample,
 };
-use num_traits::AsPrimitive;
-
-const ALPHA: f64 = -1.5861343420693648;
-const BETA: f64 = -0.0529801185718856;
-const GAMMA: f64 = 0.8829110755411875;
-const DELTA: f64 = 0.4435068520511142;
-const K: f64 = 1.1496043988602418;
-const INV_K: f64 = 0.86986445162478079;
-
-const STEPS: [LiftStep; 4] = [
-    LiftStep::Predict(ALPHA),
-    LiftStep::Update(BETA),
-    LiftStep::Predict(GAMMA),
-    LiftStep::Update(DELTA),
-];
 
 pub(crate) struct Cdf97<T> {
     kernels: LiftKernels<T>,
@@ -61,10 +46,7 @@ impl<T: LiftKernelsProvider> Default for Cdf97<T> {
     }
 }
 
-impl<T: WaveletSample> DwtForwardExecutor<T> for Cdf97<T>
-where
-    f64: AsPrimitive<T>,
-{
+impl<T: WaveletSample> DwtForwardExecutor<T> for Cdf97<T> {
     /// Perform the forward CDF 9/7 DWT (lifting scheme) on a 1D signal.
     /// Splits the signal into approximation (low-pass) and detail (high-pass) coefficients.
     fn execute_forward(
@@ -83,8 +65,7 @@ where
         if details.len() != n / 2 {
             return Err(OscletError::ApproxSizeNotMatches(details.len(), n));
         }
-        self.kernels
-            .forward(input, approx, details, &STEPS, Some((K, INV_K)));
+        self.kernels.forward97(input, approx, details);
         Ok(())
     }
 
@@ -110,10 +91,7 @@ where
     }
 }
 
-impl<T: WaveletSample> DwtInverseExecutor<T> for Cdf97<T>
-where
-    f64: AsPrimitive<T>,
-{
+impl<T: WaveletSample> DwtInverseExecutor<T> for Cdf97<T> {
     /// Perform the inverse CDF 9/7 DWT (lifting scheme) to reconstruct the original signal.
     fn execute_inverse(
         &self,
@@ -141,8 +119,8 @@ where
         if n < 4 {
             return Err(OscletError::MinFilterSize(n, 4));
         }
-        self.kernels
-            .inverse(approx, details, output, &STEPS, Some((K, INV_K)))
+        self.kernels.inverse97(approx, details, output);
+        Ok(())
     }
 
     fn idwt_size(&self, input_length: DwtSize) -> usize {
@@ -150,10 +128,7 @@ where
     }
 }
 
-impl<T: WaveletSample> IncompleteDwtExecutor<T> for Cdf97<T>
-where
-    f64: AsPrimitive<T>,
-{
+impl<T: WaveletSample> IncompleteDwtExecutor<T> for Cdf97<T> {
     fn filter_length(&self) -> usize {
         10
     }

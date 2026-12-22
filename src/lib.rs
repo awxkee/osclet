@@ -68,11 +68,13 @@ mod simd;
 mod sse;
 mod symlets;
 mod t2;
+mod threshold;
 mod transpose;
 mod util;
 mod vaidyanathan;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 mod wasm;
+mod workspace;
 
 pub(crate) trait WaveletSample:
     Copy
@@ -81,10 +83,14 @@ pub(crate) trait WaveletSample:
     + Add<Self, Output = Self>
     + Sub<Self, Output = Self>
     + Mul<Self, Output = Self>
+    + PartialOrd
+    + AsPrimitive<f64>
+    + Into<f64>
     + Neg<Output = Self>
     + Default
     + MakeArenaFactoryProvider<Self>
     + ConvolveFactory<Self>
+    + DilatedKernelProvider
     + Sqrt2Provider<Self>
     + Default
     + Send
@@ -103,6 +109,7 @@ use crate::completed::CompletedDwtExecutor;
 use crate::convolve1d::ConvolveFactory;
 use crate::factory::DwtFactory;
 use crate::filter_padding::MakeArenaFactoryProvider;
+use crate::modwt::dilated::DilatedKernelProvider;
 use crate::modwt::{MoDwtHandler, Sqrt2Provider};
 use crate::t2::Wavelet2DTransform;
 use crate::transpose::TransposeFactory;
@@ -114,11 +121,13 @@ pub use coiflet::CoifletFamily;
 pub use daubechies::DaubechiesFamily;
 pub use dmey::DiscreteMeyerWavelet;
 pub use err::OscletError;
-pub use modwt::MoDwtExecutor;
+pub use modwt::{LevelVariance, MoDwtExecutor, Mra};
 pub use symlets::SymletFamily;
 pub use t2::{Dwt2DExecutor, FilterBank2D, FilterBank2DMut};
-pub use util::{dwt_length, idwt_length};
+pub use threshold::{ThresholdRule, noise_sigma, shrink, universal_threshold};
+pub use util::{dwt_length, idwt_length, modwt_border_length, modwt_max_level};
 pub use vaidyanathan::Vaidyanathan;
+pub use workspace::DwtWorkspace;
 
 /// Provides wavelet filter coefficients for discrete wavelet transforms.
 ///
@@ -502,7 +511,7 @@ impl Osclet {
         }
         Ok(Arc::new(MoDwtHandler::new(
             fill_wavelet(&wave)?,
-            T::make_convolution_1d(border_mode),
+            border_mode,
         )))
     }
 
@@ -528,7 +537,7 @@ impl Osclet {
         }
         Ok(Arc::new(MoDwtHandler::new_stationary(
             fill_wavelet(&wave)?,
-            T::make_convolution_1d(border_mode),
+            border_mode,
         )))
     }
 
